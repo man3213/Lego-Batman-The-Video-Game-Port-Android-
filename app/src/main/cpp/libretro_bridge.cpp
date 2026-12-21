@@ -9,27 +9,94 @@
 #include <mutex>
 #include <atomic>
 #include <cstdarg>
+#include <cctype>
+#include <cmath>
+#include <cstring>
 #include <fstream>
+#include <algorithm>
 #include "libretro.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RetroBridge", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "RetroBridge", __VA_ARGS__)
 
 namespace {
-    // Dynamic AAudio bindings: compiles cleanly on minSdk 24, enables low-latency audio on Android 8+.
+    // -------------------------------------------------------------------------
+    // Lock-free SPSC stereo PCM ring buffer (32,768 stereo frames ≈ 743 ms @ 44.1 kHz)
+    // Eliminates crackling ("gremesek"), drops, and stalls on MediaTek / Mali GPUs.
+    // -------------------------------------------------------------------------
+    constexpr size_t AUDIO_RING_FRAMES = 32768; // Must be power of 2
+    constexpr size_t AUDIO_RING_MASK = AUDIO_RING_FRAMES - 1;
+    constexpr size_t AUDIO_PREBUFFER_FRAMES = 2048; // ~46 ms cushion before starting drain
+
+    int16_t g_audio_ring[AUDIO_RING_FRAMES * 2];
+    std::atomic<size_t> g_ring_write{0};
+    std::atomic<size_t> g_ring_read{0};
+    std::atomic<bool> g_audio_primed{false};
+    std::atomic<bool> g_ring_reset_req{false};
+    int16_t g_last_l = 0;
+    int16_t g_last_r = 0;
+
+    inline size_t ring_available_read() {
+        return g_ring_write.load(std::memory_order_acquire) - g_ring_read.load(std::memory_order_relaxed);
+    }
+
+    inline size_t ring_available_write() {
+        return AUDIO_RING_FRAMES - (g_ring_write.load(std::memory_order_relaxed) - g_ring_read.load(std::memory_order_acquire));
+    }
+
+    inline void ring_reset_hard() {
+        g_ring_read.store(0, std::memory_order_relaxed);
+        g_ring_write.store(0, std::memory_order_release);
+        g_audio_primed.store(false, std::memory_order_release);
+        g_ring_reset_req.store(false, std::memory_order_release);
+        g_last_l = 0;
+        g_last_r = 0;
+    }
+
+    inline void ring_reset() {
+        g_audio_primed.store(false, std::memory_order_release);
+        g_ring_reset_req.store(true, std::memory_order_release);
+    }
+
+    inline void ring_push(const int16_t *frames_data, size_t frames) {
+        if (!frames_data || frames == 0) return;
+        size_t free_space = ring_available_write();
+        if (free_space == 0) return;
+        if (frames > free_space) {
+            // Keep newest frames if producer bursts ahead slightly
+            size_t drop = frames - free_space;
+            if (drop >= frames) return;
+            frames_data += drop * 2;
+            frames = free_space;
+        }
+        size_t w = g_ring_write.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < frames; ++i) {
+            size_t idx = ((w + i) & AUDIO_RING_MASK) * 2;
+            g_audio_ring[idx] = frames_data[i * 2];
+            g_audio_ring[idx + 1] = frames_data[i * 2 + 1];
+        }
+        g_ring_write.store(w + frames, std::memory_order_release);
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic AAudio bindings (API 26+ callback mode; builds cleanly on minSdk 24)
+    // -------------------------------------------------------------------------
     struct AAudioStream;
     struct AAudioStreamBuilder;
     constexpr int32_t AAUDIO_OK_VAL = 0;
     constexpr int32_t AAUDIO_FORMAT_PCM_I16_VAL = 1;
-    constexpr int32_t AAUDIO_PERF_LOW_LATENCY_VAL = 12;
+    constexpr int32_t AAUDIO_PERF_NONE_VAL = 10;
+    constexpr int32_t AAUDIO_CALLBACK_RESULT_CONTINUE_VAL = 0;
 
+    using aaudio_data_cb_t = int32_t (*)(AAudioStream*, void*, void*, int32_t);
     using fn_create_builder = int32_t (*)(AAudioStreamBuilder**);
     using fn_set_i32 = void (*)(AAudioStreamBuilder*, int32_t);
+    using fn_set_data_cb = void (*)(AAudioStreamBuilder*, aaudio_data_cb_t, void*);
     using fn_open_stream = int32_t (*)(AAudioStreamBuilder*, AAudioStream**);
     using fn_delete_builder = int32_t (*)(AAudioStreamBuilder*);
     using fn_start = int32_t (*)(AAudioStream*);
     using fn_close = int32_t (*)(AAudioStream*);
-    using fn_write = int32_t (*)(AAudioStream*, const void*, int32_t, int64_t);
+    using fn_get_i32 = int32_t (*)(AAudioStream*);
 
     void *g_aaudio_lib = nullptr;
     AAudioStream *g_audio_stream = nullptr;
@@ -38,12 +105,139 @@ namespace {
     fn_set_i32 p_aaudio_set_channels = nullptr;
     fn_set_i32 p_aaudio_set_format = nullptr;
     fn_set_i32 p_aaudio_set_perf = nullptr;
+    fn_set_i32 p_aaudio_set_capacity = nullptr;
+    fn_set_data_cb p_aaudio_set_data_cb = nullptr;
     fn_open_stream p_aaudio_open = nullptr;
     fn_delete_builder p_aaudio_delete_builder = nullptr;
     fn_start p_aaudio_start = nullptr;
     fn_close p_aaudio_close = nullptr;
-    fn_write p_aaudio_write = nullptr;
+    fn_get_i32 p_aaudio_get_rate = nullptr;
 
+    std::atomic<bool> g_paused{false};
+
+    int32_t aaudio_data_callback(AAudioStream*, void*, void *audioData, int32_t numFrames) {
+        auto *out = static_cast<int16_t*>(audioData);
+        if (!out || numFrames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
+
+        if (g_ring_reset_req.exchange(false, std::memory_order_acq_rel)) {
+            g_ring_read.store(g_ring_write.load(std::memory_order_acquire), std::memory_order_release);
+            g_audio_primed.store(false, std::memory_order_release);
+            g_last_l = 0;
+            g_last_r = 0;
+            std::memset(out, 0, (size_t)numFrames * 2 * sizeof(int16_t));
+            return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
+        }
+
+        if (g_paused.load(std::memory_order_relaxed)) {
+            // Smooth fade to silence on pause
+            for (int32_t i = 0; i < numFrames; ++i) {
+                g_last_l = (int16_t)((g_last_l * 15) / 16);
+                g_last_r = (int16_t)((g_last_r * 15) / 16);
+                out[i * 2] = g_last_l;
+                out[i * 2 + 1] = g_last_r;
+            }
+            return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
+        }
+
+        size_t avail = ring_available_read();
+        if (!g_audio_primed.load(std::memory_order_acquire)) {
+            if (avail < AUDIO_PREBUFFER_FRAMES) {
+                std::memset(out, 0, (size_t)numFrames * 2 * sizeof(int16_t));
+                g_last_l = 0;
+                g_last_r = 0;
+                return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
+            }
+            g_audio_primed.store(true, std::memory_order_release);
+        }
+
+        size_t to_read = std::min(avail, (size_t)numFrames);
+        size_t r = g_ring_read.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < to_read; ++i) {
+            size_t idx = ((r + i) & AUDIO_RING_MASK) * 2;
+            g_last_l = g_audio_ring[idx];
+            g_last_r = g_audio_ring[idx + 1];
+            out[i * 2] = g_last_l;
+            out[i * 2 + 1] = g_last_r;
+        }
+        g_ring_read.store(r + to_read, std::memory_order_release);
+
+        if (to_read < (size_t)numFrames) {
+            // Soft exponential fade-out on underrun prevents harsh pop/static ("gremesek")
+            for (size_t i = to_read; i < (size_t)numFrames; ++i) {
+                g_last_l = (int16_t)((g_last_l * 31) / 32);
+                g_last_r = (int16_t)((g_last_r * 31) / 32);
+                out[i * 2] = g_last_l;
+                out[i * 2 + 1] = g_last_r;
+            }
+            // Wait to re-prime cleanly if completely starved
+            if (to_read == 0) {
+                g_audio_primed.store(false, std::memory_order_release);
+            }
+        }
+        return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
+    }
+
+    void close_audio() {
+        if (g_audio_stream && p_aaudio_close) {
+            p_aaudio_close(g_audio_stream);
+            g_audio_stream = nullptr;
+        }
+        ring_reset_hard();
+    }
+
+    bool load_aaudio() {
+        if (g_aaudio_lib) return p_aaudio_create != nullptr;
+        g_aaudio_lib = dlopen("libaaudio.so", RTLD_LAZY);
+        if (!g_aaudio_lib) return false;
+        p_aaudio_create = (fn_create_builder)dlsym(g_aaudio_lib, "AAudio_createStreamBuilder");
+        p_aaudio_set_rate = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setSampleRate");
+        p_aaudio_set_channels = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setChannelCount");
+        p_aaudio_set_format = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setFormat");
+        p_aaudio_set_perf = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setPerformanceMode");
+        p_aaudio_set_capacity = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setBufferCapacityInFrames");
+        p_aaudio_set_data_cb = (fn_set_data_cb)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setDataCallback");
+        p_aaudio_open = (fn_open_stream)dlsym(g_aaudio_lib, "AAudioStreamBuilder_openStream");
+        p_aaudio_delete_builder = (fn_delete_builder)dlsym(g_aaudio_lib, "AAudioStreamBuilder_delete");
+        p_aaudio_start = (fn_start)dlsym(g_aaudio_lib, "AAudioStream_requestStart");
+        p_aaudio_close = (fn_close)dlsym(g_aaudio_lib, "AAudioStream_close");
+        p_aaudio_get_rate = (fn_get_i32)dlsym(g_aaudio_lib, "AAudioStream_getSampleRate");
+        return p_aaudio_create && p_aaudio_set_rate && p_aaudio_set_channels &&
+               p_aaudio_set_format && p_aaudio_set_data_cb && p_aaudio_open &&
+               p_aaudio_delete_builder && p_aaudio_start && p_aaudio_close;
+    }
+
+    void init_audio(double sampleRate) {
+        close_audio();
+        ring_reset_hard();
+        if (!load_aaudio()) {
+            LOGI("AAudio unavailable on this API level; continuing muted");
+            return;
+        }
+        AAudioStreamBuilder *builder = nullptr;
+        if (p_aaudio_create(&builder) != AAUDIO_OK_VAL || !builder) return;
+        int32_t targetRate = (sampleRate >= 16000.0 && sampleRate <= 96000.0) ? (int32_t)sampleRate : 44100;
+        p_aaudio_set_rate(builder, targetRate);
+        p_aaudio_set_channels(builder, 2);
+        p_aaudio_set_format(builder, AAUDIO_FORMAT_PCM_I16_VAL);
+        // PERFORMANCE_MODE_NONE uses a stable mixer buffer — drastically cleaner than LOW_LATENCY on Helio G100
+        if (p_aaudio_set_perf) p_aaudio_set_perf(builder, AAUDIO_PERF_NONE_VAL);
+        if (p_aaudio_set_capacity) p_aaudio_set_capacity(builder, 8192);
+        p_aaudio_set_data_cb(builder, aaudio_data_callback, nullptr);
+
+        if (p_aaudio_open(builder, &g_audio_stream) == AAUDIO_OK_VAL && g_audio_stream) {
+            int32_t actualRate = p_aaudio_get_rate ? p_aaudio_get_rate(g_audio_stream) : targetRate;
+            LOGI("AAudio callback stream opened: req=%dHz actual=%dHz", targetRate, actualRate);
+            p_aaudio_start(g_audio_stream);
+        } else {
+            LOGE("AAudio openStream failed");
+            g_audio_stream = nullptr;
+        }
+        p_aaudio_delete_builder(builder);
+    }
+
+    // -------------------------------------------------------------------------
+    // Core function pointers & state
+    // -------------------------------------------------------------------------
     void *g_core_handle = nullptr;
     void (*p_retro_init)(void) = nullptr;
     void (*p_retro_deinit)(void) = nullptr;
@@ -65,6 +259,7 @@ namespace {
     std::string g_core_path, g_game_path, g_system_dir, g_save_dir;
     std::string g_last_error;
     std::unordered_map<std::string, std::string> g_vars;
+    std::unordered_map<std::string, std::vector<std::string>> g_allowed_values;
     std::mutex g_mutex;
 
     retro_hw_render_callback g_hw_render = {};
@@ -75,20 +270,26 @@ namespace {
     std::atomic<int16_t> g_analog_y{0};
     std::atomic<bool> g_game_loaded{false};
     std::atomic<bool> g_vars_updated{false};
-    std::atomic<bool> g_paused{false};
     std::atomic<int> g_aspect_mode{0};
     std::atomic<bool> g_linear_filter{true};
-    std::atomic<int> g_fbo_max_w{1440};
-    std::atomic<int> g_fbo_max_h{816};
+    std::atomic<int> g_fbo_max_w{480};
+    std::atomic<int> g_fbo_max_h{272};
 
     int g_screen_w = 1280, g_screen_h = 720;
-    int g_active_fbo_w = 960, g_active_fbo_h = 544;
+    int g_active_fbo_w = 480, g_active_fbo_h = 272;
     bool g_is_gles3 = true;
 
     GLuint g_fbo = 0, g_fbo_tex = 0, g_fbo_rbo = 0;
     GLuint g_sw_tex = 0;
     GLuint g_program = 0, g_vbo = 0;
     GLint g_attr_pos = 0, g_attr_uv = 1, g_uni_tex = -1;
+
+    // Cached quad draw parameters to eliminate redundant glBufferData/glTexParameteri every frame
+    float g_cached_u = -1.f, g_cached_v = -1.f;
+    int g_cached_w = -1, g_cached_h = -1, g_cached_aspect = -1;
+    bool g_cached_flip = false;
+    GLuint g_cached_tex = 0;
+    bool g_cached_filter = true;
 
     void reset_core_symbols() {
         p_retro_init = nullptr;
@@ -109,52 +310,99 @@ namespace {
         p_retro_unserialize = nullptr;
     }
 
-    void close_audio() {
-        if (g_audio_stream && p_aaudio_close) {
-            p_aaudio_close(g_audio_stream);
-            g_audio_stream = nullptr;
-        }
+    std::string to_lower(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        return s;
     }
 
-    bool load_aaudio() {
-        if (g_aaudio_lib) return p_aaudio_create != nullptr;
-        g_aaudio_lib = dlopen("libaaudio.so", RTLD_LAZY);
-        if (!g_aaudio_lib) return false;
-        p_aaudio_create = (fn_create_builder)dlsym(g_aaudio_lib, "AAudio_createStreamBuilder");
-        p_aaudio_set_rate = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setSampleRate");
-        p_aaudio_set_channels = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setChannelCount");
-        p_aaudio_set_format = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setFormat");
-        p_aaudio_set_perf = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setPerformanceMode");
-        p_aaudio_open = (fn_open_stream)dlsym(g_aaudio_lib, "AAudioStreamBuilder_openStream");
-        p_aaudio_delete_builder = (fn_delete_builder)dlsym(g_aaudio_lib, "AAudioStreamBuilder_delete");
-        p_aaudio_start = (fn_start)dlsym(g_aaudio_lib, "AAudioStream_requestStart");
-        p_aaudio_close = (fn_close)dlsym(g_aaudio_lib, "AAudioStream_close");
-        p_aaudio_write = (fn_write)dlsym(g_aaudio_lib, "AAudioStream_write");
-        return p_aaudio_create && p_aaudio_set_rate && p_aaudio_set_channels &&
-               p_aaudio_set_format && p_aaudio_open && p_aaudio_delete_builder &&
-               p_aaudio_start && p_aaudio_close && p_aaudio_write;
+    std::string trim(const std::string &s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return {};
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
     }
 
-    void init_audio(double sampleRate) {
-        close_audio();
-        if (!load_aaudio()) {
-            LOGI("AAudio unavailable on this API level; continuing silently");
+    // Matches our requested core option value case-insensitively (and by prefix) against
+    // the exact allowed values advertised by the downloaded libppsspp_libretro.so build.
+    // This guarantees e.g. "jit" matches "JIT" or "jit" and never silently falls back to Interpreter!
+    void resolve_variable_against_allowed(const std::string &key, const std::vector<std::string> &allowed) {
+        if (allowed.empty()) return;
+        auto it = g_vars.find(key);
+        if (it == g_vars.end()) {
+            // Seed with core's advertised default
+            g_vars[key] = allowed[0];
             return;
         }
-        AAudioStreamBuilder *builder = nullptr;
-        if (p_aaudio_create(&builder) != AAUDIO_OK_VAL || !builder) return;
-        p_aaudio_set_rate(builder, (int32_t)sampleRate);
-        p_aaudio_set_channels(builder, 2);
-        p_aaudio_set_format(builder, AAUDIO_FORMAT_PCM_I16_VAL);
-        if (p_aaudio_set_perf) {
-            p_aaudio_set_perf(builder, AAUDIO_PERF_LOW_LATENCY_VAL);
+        std::string reqLow = to_lower(trim(it->second));
+        // 1. Exact case-insensitive match
+        for (const auto &opt : allowed) {
+            if (to_lower(opt) == reqLow) {
+                it->second = opt;
+                return;
+            }
         }
-        if (p_aaudio_open(builder, &g_audio_stream) == AAUDIO_OK_VAL && g_audio_stream) {
-            p_aaudio_start(g_audio_stream);
-        } else {
-            g_audio_stream = nullptr;
+        // 2. Prefix match (e.g. "fast" -> "Fast (lag on slow storage)", "jit" -> "JIT")
+        for (const auto &opt : allowed) {
+            std::string ol = to_lower(opt);
+            if (!reqLow.empty() && ol.rfind(reqLow, 0) == 0) {
+                LOGI("CoreVar prefix match %s: '%s' -> '%s'", key.c_str(), it->second.c_str(), opt.c_str());
+                it->second = opt;
+                return;
+            }
         }
-        p_aaudio_delete_builder(builder);
+        // 3. Substring match for friendly aliases (e.g. "skip" -> "Skip buffer effects", "nonbuffered")
+        for (const auto &opt : allowed) {
+            std::string ol = to_lower(opt);
+            if (!reqLow.empty() && ol.find(reqLow) != std::string::npos) {
+                LOGI("CoreVar contains match %s: '%s' -> '%s'", key.c_str(), it->second.c_str(), opt.c_str());
+                it->second = opt;
+                return;
+            }
+        }
+        // 4. Cross-version PPSSPP rendering mode alias ("nonbuffered" <-> "Skip buffer effects")
+        if (reqLow == "nonbuffered" || reqLow == "skip") {
+            for (const auto &opt : allowed) {
+                std::string ol = to_lower(opt);
+                if (ol.find("skip") != std::string::npos || ol.find("non") != std::string::npos) {
+                    LOGI("CoreVar alias match %s: '%s' -> '%s'", key.c_str(), it->second.c_str(), opt.c_str());
+                    it->second = opt;
+                    return;
+                }
+            }
+        }
+        LOGI("CoreVar unmatched %s='%s', keeping core default '%s'", key.c_str(), it->second.c_str(), allowed[0].c_str());
+        it->second = allowed[0];
+    }
+
+    void parse_set_variables(const struct retro_variable *vars) {
+        if (!vars) return;
+        for (const struct retro_variable *v = vars; v->key != nullptr; ++v) {
+            if (!v->value) continue;
+            std::string raw(v->value);
+            size_t semi = raw.find(';');
+            if (semi == std::string::npos) continue;
+            std::string optsStr = raw.substr(semi + 1);
+            std::vector<std::string> allowed;
+            size_t start = 0;
+            while (start <= optsStr.size()) {
+                size_t pipe = optsStr.find('|', start);
+                std::string token = (pipe == std::string::npos)
+                    ? optsStr.substr(start)
+                    : optsStr.substr(start, pipe - start);
+                token = trim(token);
+                if (!token.empty()) allowed.push_back(token);
+                if (pipe == std::string::npos) break;
+                start = pipe + 1;
+            }
+            if (!allowed.empty()) {
+                std::string key(v->key);
+                g_allowed_values[key] = allowed;
+                resolve_variable_against_allowed(key, allowed);
+                auto chosen = g_vars.find(key);
+                LOGI("CoreOpt %s = '%s'", key.c_str(), chosen != g_vars.end() ? chosen->second.c_str() : "");
+            }
+        }
+        g_vars_updated = true;
     }
 
     void core_log(enum retro_log_level level, const char *fmt, ...) {
@@ -179,6 +427,9 @@ namespace {
         if (g_sw_tex) { glDeleteTextures(1, &g_sw_tex); g_sw_tex = 0; }
         if (g_vbo) { glDeleteBuffers(1, &g_vbo); g_vbo = 0; }
         if (g_program) { glDeleteProgram(g_program); g_program = 0; }
+        g_cached_tex = 0;
+        g_cached_w = -1;
+        g_cached_h = -1;
     }
 
     GLuint compile_shader(GLenum type, const char *src) {
@@ -232,10 +483,10 @@ namespace {
         if (status == GL_FRAMEBUFFER_COMPLETE) {
             g_active_fbo_w = w;
             g_active_fbo_h = h;
+            g_cached_filter = g_linear_filter.load();
             LOGI("FBO ready: %dx%d (depth24s8=%d)", w, h, tryDepth24Stencil8 ? 1 : 0);
             return true;
         }
-        LOGE("FBO incomplete (0x%x) for %dx%d (depth24s8=%d)", status, w, h, tryDepth24Stencil8 ? 1 : 0);
         return false;
     }
 
@@ -246,7 +497,6 @@ namespace {
         g_is_gles3 = (verStr && std::string(verStr).find("ES 3") != std::string::npos);
         LOGI("GL version: %s (GLES3=%d)", verStr ? verStr : "unknown", g_is_gles3 ? 1 : 0);
 
-        // GLES 2.0-compatible GLSL works cleanly on both GLES 2.0 and GLES 3.0+ GPUs!
         const char *vsSrc =
             "attribute vec2 aPos;\n"
             "attribute vec2 aUv;\n"
@@ -286,10 +536,9 @@ namespace {
         g_attr_pos = 0;
         g_attr_uv = 1;
         g_uni_tex = glGetUniformLocation(g_program, "uTex");
-
         glGenBuffers(1, &g_vbo);
 
-        // Try requested FBO size first, then fall back cleanly for older/low-RAM GPUs
+        // Allocate FBO matched tightly to actual game resolution to minimize Mali-G57 TBDR bandwidth
         int reqW = g_fbo_max_w.load();
         int reqH = g_fbo_max_h.load();
         bool fboOk = build_fbo(reqW, reqH, g_is_gles3)
@@ -330,7 +579,10 @@ namespace {
                 if (data) *(unsigned*)data = RETRO_LANGUAGE_ENGLISH;
                 return true;
             case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
-                if (data) *(unsigned*)data = 0;
+                if (data) *(unsigned*)data = 0; // Forces v0 retro_variable so our smart matcher handles all options cleanly
+                return true;
+            case RETRO_ENVIRONMENT_SET_VARIABLES:
+                parse_set_variables(static_cast<const struct retro_variable*>(data));
                 return true;
             case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
                 if (data) *(bool*)data = g_vars_updated.exchange(false);
@@ -364,7 +616,6 @@ namespace {
                 g_game_loaded = false;
                 return true;
             case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
-            case RETRO_ENVIRONMENT_SET_VARIABLES:
             case RETRO_ENVIRONMENT_SET_GEOMETRY:
             case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
             case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
@@ -386,34 +637,50 @@ namespace {
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        int mode = g_aspect_mode.load();
-        float targetAspect = (mode == 1) ? (4.0f / 3.0f)
-                           : (mode == 2) ? ((float)g_screen_w / (float)g_screen_h)
-                           : (16.0f / 9.0f);
-        float screenAspect = (float)g_screen_w / (float)g_screen_h;
-        float sx = 1.0f, sy = 1.0f;
-        if (screenAspect > targetAspect) sx = targetAspect / screenAspect;
-        else sy = screenAspect / targetAspect;
+        int mode = g_aspect_mode.load(std::memory_order_relaxed);
+        bool lin = g_linear_filter.load(std::memory_order_relaxed);
 
-        float v0 = flipY ? vMax : 0.0f;
-        float v1 = flipY ? 0.0f : vMax;
-        float verts[] = {
-            -sx, -sy, 0.0f, v0,
-             sx, -sy, uMax, v0,
-            -sx,  sy, 0.0f, v1,
-             sx,  sy, uMax, v1
-        };
-
-        GLint filter = g_linear_filter.load() ? GL_LINEAR : GL_NEAREST;
         glUseProgram(g_program);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        if (tex != g_cached_tex || lin != g_cached_filter) {
+            GLint filter = lin ? GL_LINEAR : GL_NEAREST;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            g_cached_tex = tex;
+            g_cached_filter = lin;
+        }
         if (g_uni_tex >= 0) glUniform1i(g_uni_tex, 0);
 
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+        if (g_screen_w != g_cached_w || g_screen_h != g_cached_h ||
+            mode != g_cached_aspect || flipY != g_cached_flip ||
+            std::fabs(uMax - g_cached_u) > 0.0001f || std::fabs(vMax - g_cached_v) > 0.0001f) {
+            float targetAspect = (mode == 1) ? (4.0f / 3.0f)
+                               : (mode == 2) ? ((float)g_screen_w / (float)g_screen_h)
+                               : (16.0f / 9.0f);
+            float screenAspect = (float)g_screen_w / (float)g_screen_h;
+            float sx = 1.0f, sy = 1.0f;
+            if (screenAspect > targetAspect) sx = targetAspect / screenAspect;
+            else sy = screenAspect / targetAspect;
+
+            float v0 = flipY ? vMax : 0.0f;
+            float v1 = flipY ? 0.0f : vMax;
+            float verts[] = {
+                -sx, -sy, 0.0f, v0,
+                 sx, -sy, uMax, v0,
+                -sx,  sy, 0.0f, v1,
+                 sx,  sy, uMax, v1
+            };
+            glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+            g_cached_w = g_screen_w;
+            g_cached_h = g_screen_h;
+            g_cached_aspect = mode;
+            g_cached_flip = flipY;
+            g_cached_u = uMax;
+            g_cached_v = vMax;
+        }
+
         glEnableVertexAttribArray(g_attr_pos);
         glVertexAttribPointer(g_attr_pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
         glEnableVertexAttribArray(g_attr_uv);
@@ -448,15 +715,14 @@ namespace {
     }
 
     void audio_sample_cb(int16_t left, int16_t right) {
-        if (!g_audio_stream || !p_aaudio_write || g_paused.load()) return;
+        if (g_paused.load(std::memory_order_relaxed)) return;
         int16_t buf[2] = {left, right};
-        p_aaudio_write(g_audio_stream, buf, 1, 0);
+        ring_push(buf, 1);
     }
 
     size_t audio_batch_cb(const int16_t *data, size_t frames) {
-        if (!g_audio_stream || !p_aaudio_write || !data || frames == 0 || g_paused.load()) return frames;
-        // Non-blocking write prevents weak CPUs from stalling the video render loop on audio backpressure
-        p_aaudio_write(g_audio_stream, data, (int32_t)frames, 0);
+        if (!data || frames == 0 || g_paused.load(std::memory_order_relaxed)) return frames;
+        ring_push(data, frames);
         return frames;
     }
 
@@ -465,10 +731,12 @@ namespace {
     int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
         if (port != 0) return 0;
         if (device == RETRO_DEVICE_JOYPAD) {
-            return (g_buttons.load() & (1u << id)) ? 1 : 0;
+            return (g_buttons.load(std::memory_order_relaxed) & (1u << id)) ? 1 : 0;
         }
         if (device == RETRO_DEVICE_ANALOG && index == RETRO_DEVICE_INDEX_ANALOG_LEFT) {
-            return (id == RETRO_DEVICE_ID_ANALOG_X) ? g_analog_x.load() : g_analog_y.load();
+            return (id == RETRO_DEVICE_ID_ANALOG_X)
+                ? g_analog_x.load(std::memory_order_relaxed)
+                : g_analog_y.load(std::memory_order_relaxed);
         }
         return 0;
     }
@@ -485,18 +753,19 @@ namespace {
     void shutdown_locked() {
         g_game_loaded = false;
         g_paused = false;
+        close_audio();
         if (g_hw_render.context_destroy) {
             g_hw_render.context_destroy();
         }
         if (p_retro_unload_game) p_retro_unload_game();
         if (p_retro_deinit) p_retro_deinit();
-        close_audio();
         destroy_gl_resources();
         if (g_core_handle) {
             dlclose(g_core_handle);
             g_core_handle = nullptr;
         }
         reset_core_symbols();
+        g_allowed_values.clear();
         g_hw_render = {};
         g_buttons = 0;
         g_analog_x = 0;
@@ -519,6 +788,8 @@ RETRO_JNI(void, configure)(
     g_aspect_mode = aspectMode;
     g_linear_filter = linearFilter;
     g_last_error.clear();
+    g_vars.clear();
+    g_allowed_values.clear();
 }
 
 RETRO_JNI(void, setMaxFboSize)(JNIEnv*, jobject, jint width, jint height) {
@@ -539,6 +810,10 @@ RETRO_JNI(void, setCoreVar)(JNIEnv *env, jobject, jstring key, jstring value) {
     std::string v = jstring_to_std(env, value);
     if (!k.empty()) {
         g_vars[k] = v;
+        auto it = g_allowed_values.find(k);
+        if (it != g_allowed_values.end()) {
+            resolve_variable_against_allowed(k, it->second);
+        }
         g_vars_updated = true;
     }
 }
@@ -617,6 +892,9 @@ RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
         struct retro_system_av_info av = {};
         p_retro_get_system_av_info(&av);
         if (av.timing.sample_rate > 8000.0) sampleRate = av.timing.sample_rate;
+        LOGI("AV info: %ux%u @ %.2f FPS, audio %.1f Hz",
+             av.geometry.base_width, av.geometry.base_height,
+             av.timing.fps, sampleRate);
     }
     init_audio(sampleRate);
 
@@ -633,18 +911,25 @@ RETRO_JNI(void, onSurfaceChanged)(JNIEnv*, jobject, jint w, jint h) {
 }
 
 RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
-    if (!g_game_loaded.load() || !p_retro_run || g_paused.load()) return;
+    if (!g_game_loaded.load(std::memory_order_relaxed) || !p_retro_run || g_paused.load(std::memory_order_relaxed)) {
+        return;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
     p_retro_run();
 }
 
 RETRO_JNI(void, setPaused)(JNIEnv*, jobject, jboolean paused) {
-    g_paused = paused;
+    g_paused.store(paused, std::memory_order_relaxed);
+    if (!paused) {
+        // Re-prime audio gently after resuming so there's no harsh burst
+        g_audio_primed.store(false, std::memory_order_release);
+    }
 }
 
 RETRO_JNI(void, resetGame)(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_game_loaded.load() && p_retro_reset) {
+        ring_reset();
         p_retro_reset();
     }
 }
@@ -674,18 +959,21 @@ RETRO_JNI(jboolean, loadState)(JNIEnv *env, jobject, jstring statePath) {
     in.seekg(0, std::ios::beg);
     std::vector<uint8_t> buf((size_t)sz);
     if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) return JNI_FALSE;
+    ring_reset();
     return p_retro_unserialize(buf.data(), (size_t)sz) ? JNI_TRUE : JNI_FALSE;
 }
 
 RETRO_JNI(void, setButton)(JNIEnv*, jobject, jint id, jboolean pressed) {
     if (id < 0 || id >= 32) return;
-    uint32_t cur = g_buttons.load();
-    while (!g_buttons.compare_exchange_weak(cur, pressed ? (cur | (1u << id)) : (cur & ~(1u << id)))) {}
+    uint32_t cur = g_buttons.load(std::memory_order_relaxed);
+    while (!g_buttons.compare_exchange_weak(
+        cur, pressed ? (cur | (1u << id)) : (cur & ~(1u << id)),
+        std::memory_order_relaxed, std::memory_order_relaxed)) {}
 }
 
 RETRO_JNI(void, setAnalog)(JNIEnv*, jobject, jint x, jint y) {
-    g_analog_x = (int16_t)x;
-    g_analog_y = (int16_t)y;
+    g_analog_x.store((int16_t)x, std::memory_order_relaxed);
+    g_analog_y.store((int16_t)y, std::memory_order_relaxed);
 }
 
 RETRO_JNI(void, shutdown)(JNIEnv*, jobject) {

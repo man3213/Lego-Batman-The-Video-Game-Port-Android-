@@ -357,6 +357,11 @@ private fun LauncherScreen(
                                         putExtra(EmulationActivity.EXTRA_HW_TRANSFORM, settings.hardwareTransform)
                                         putExtra(EmulationActivity.EXTRA_VERTEX_CACHE, settings.vertexCache)
                                         putExtra(EmulationActivity.EXTRA_FAST_MEMORY, settings.fastMemory)
+                                        putExtra(EmulationActivity.EXTRA_DISABLE_SLOW_EFFECTS, settings.disableSlowEffects)
+                                        putExtra(EmulationActivity.EXTRA_LAZY_TEX_CACHE, settings.lazyTextureCaching)
+                                        putExtra(EmulationActivity.EXTRA_SW_SKINNING, settings.softwareSkinning)
+                                        putExtra(EmulationActivity.EXTRA_CACHE_ISO, settings.cacheIsoInRam)
+                                        putExtra(EmulationActivity.EXTRA_DEVICE_TIER, uiState.deviceProfile.tier.name)
                                         putExtra(EmulationActivity.EXTRA_SHOW_FPS, settings.showFps)
                                         putExtra(EmulationActivity.EXTRA_VIRTUAL_PAD, settings.showVirtualPad)
                                         putExtra(EmulationActivity.EXTRA_PAD_OPACITY, settings.padOpacity)
@@ -366,6 +371,7 @@ private fun LauncherScreen(
                                     ctx.startActivity(intent)
                                 },
                                 onDelete = viewModel::deleteGame,
+                                onMigrateGame = viewModel::migrateGame,
                                 onPreviewPad = {
                                     val intent = Intent(ctx, EmulationActivity::class.java).apply {
                                         putExtra(EmulationActivity.EXTRA_PREVIEW_MODE, true)

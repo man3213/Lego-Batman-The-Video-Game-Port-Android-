@@ -122,40 +122,53 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
 
     fun applyGraphicsPreset(preset: String) {
         val current = settings.value
+        val ramGb = _uiState.value.deviceProfile.totalRamGb
         val updated = when (preset) {
             "battery" -> current.copy(
                 resolution = "480x272",
-                frameskip = "1",
+                frameskip = "auto",
                 renderingMode = "Skip buffer effects",
                 linearFilter = false,
                 hardwareTransform = true,
                 vertexCache = true,
-                fastMemory = true
+                fastMemory = true,
+                disableSlowEffects = true,
+                lazyTextureCaching = true,
+                softwareSkinning = true,
+                cacheIsoInRam = false
             )
             "sharp" -> current.copy(
-                resolution = "1440x816",
-                frameskip = "0",
-                renderingMode = "Buffered rendering",
-                linearFilter = true,
-                hardwareTransform = true,
-                vertexCache = true,
-                fastMemory = true
-            )
-            else -> current.copy( // balanced (Helio G100 / Mali-G57 recommended)
                 resolution = "960x544",
                 frameskip = "0",
                 renderingMode = "Buffered rendering",
                 linearFilter = true,
                 hardwareTransform = true,
                 vertexCache = true,
-                fastMemory = true
+                fastMemory = true,
+                disableSlowEffects = false,
+                lazyTextureCaching = true,
+                softwareSkinning = true,
+                cacheIsoInRam = ramGb >= 5.0f
+            )
+            else -> current.copy( // balanced (Advan X1 / Helio G100 / Mali-G57 optimal)
+                resolution = "480x272",
+                frameskip = "auto",
+                renderingMode = "Buffered rendering",
+                linearFilter = true,
+                hardwareTransform = true,
+                vertexCache = true,
+                fastMemory = true,
+                disableSlowEffects = true,
+                lazyTextureCaching = true,
+                softwareSkinning = true,
+                cacheIsoInRam = ramGb >= 5.5f
             )
         }
         saveSettings(updated)
         val label = when (preset) {
-            "battery" -> "Preset Hemat Baterai (1x PSP) diterapkan"
-            "sharp" -> "Preset Tajam (3x FHD) diterapkan"
-            else -> "Preset Optimal Helio G100 (2x HD) diterapkan"
+            "battery" -> "Preset Hemat (1x Skip Effects) diterapkan"
+            "sharp" -> "Preset Tajam (2x HD Buffered) diterapkan"
+            else -> "Preset Optimal Lancar (1x Auto-FS) diterapkan"
         }
         _uiState.update { it.copy(statusMessage = label) }
     }
@@ -171,6 +184,31 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
             val games = withContext(Dispatchers.IO) { repo.listImportedGames() }
             val msg = when (result) {
                 is ImportResult.Success -> "Berhasil menambahkan ${result.fileName}"
+                is ImportResult.Error -> result.message
+            }
+            _uiState.update {
+                it.copy(
+                    importProgress = null,
+                    importLabel = "",
+                    games = games,
+                    statusMessage = msg
+                )
+            }
+        }
+    }
+
+    fun migrateGame(game: ImportedGame) {
+        if (!game.isSlowStorage) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(importProgress = 0, importLabel = "Memindahkan ke penyimpanan cepat...") }
+            val result = withContext(Dispatchers.IO) {
+                repo.migrateGameToFastStorage(game) { pct ->
+                    _uiState.update { it.copy(importProgress = pct) }
+                }
+            }
+            val games = withContext(Dispatchers.IO) { repo.listImportedGames() }
+            val msg = when (result) {
+                is ImportResult.Success -> "${game.displayTitle} dipindah ke storage cepat!"
                 is ImportResult.Error -> result.message
             }
             _uiState.update {

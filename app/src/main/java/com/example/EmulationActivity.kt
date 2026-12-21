@@ -101,6 +101,11 @@ class EmulationActivity : ComponentActivity() {
         const val EXTRA_HW_TRANSFORM = "hw_transform"
         const val EXTRA_VERTEX_CACHE = "vertex_cache"
         const val EXTRA_FAST_MEMORY = "fast_memory"
+        const val EXTRA_DISABLE_SLOW_EFFECTS = "disable_slow_effects"
+        const val EXTRA_LAZY_TEX_CACHE = "lazy_tex_cache"
+        const val EXTRA_SW_SKINNING = "sw_skinning"
+        const val EXTRA_CACHE_ISO = "cache_iso"
+        const val EXTRA_DEVICE_TIER = "device_tier"
         const val EXTRA_SHOW_FPS = "show_fps"
         const val EXTRA_VIRTUAL_PAD = "virtual_pad"
         const val EXTRA_PAD_OPACITY = "pad_opacity"
@@ -127,14 +132,18 @@ class EmulationActivity : ComponentActivity() {
         val gamePath = intent.getStringExtra(EXTRA_GAME_PATH) ?: ""
         val gameName = intent.getStringExtra(EXTRA_GAME_NAME) ?: "game.iso"
         val gameTitle = intent.getStringExtra(EXTRA_GAME_TITLE) ?: "PSP Game"
-        val resolution = intent.getStringExtra(EXTRA_RESOLUTION) ?: "960x544"
-        val frameskip = intent.getStringExtra(EXTRA_FRAMESKIP) ?: "0"
+        val resolution = intent.getStringExtra(EXTRA_RESOLUTION) ?: "480x272"
+        val frameskip = intent.getStringExtra(EXTRA_FRAMESKIP) ?: "auto"
         val aspectMode = intent.getIntExtra(EXTRA_ASPECT_MODE, 0)
         val renderingMode = intent.getStringExtra(EXTRA_RENDERING_MODE) ?: "Buffered rendering"
         val linearFilter = intent.getBooleanExtra(EXTRA_LINEAR_FILTER, true)
         val hwTransform = intent.getBooleanExtra(EXTRA_HW_TRANSFORM, true)
         val vertexCache = intent.getBooleanExtra(EXTRA_VERTEX_CACHE, true)
         val fastMemory = intent.getBooleanExtra(EXTRA_FAST_MEMORY, true)
+        val disableSlowEffects = intent.getBooleanExtra(EXTRA_DISABLE_SLOW_EFFECTS, true)
+        val lazyTexCache = intent.getBooleanExtra(EXTRA_LAZY_TEX_CACHE, true)
+        val swSkinning = intent.getBooleanExtra(EXTRA_SW_SKINNING, true)
+        val cacheIsoInRam = intent.getBooleanExtra(EXTRA_CACHE_ISO, false)
         val initialShowFps = intent.getBooleanExtra(EXTRA_SHOW_FPS, true)
         val initialVirtualPad = intent.getBooleanExtra(EXTRA_VIRTUAL_PAD, true)
         val padOpacity = intent.getFloatExtra(EXTRA_PAD_OPACITY, 0.72f)
@@ -143,6 +152,7 @@ class EmulationActivity : ComponentActivity() {
 
         val repo = LauncherRepository(applicationContext)
         val deviceProfile = DeviceProfileDetector.detect(applicationContext)
+        val deviceTier = intent.getStringExtra(EXTRA_DEVICE_TIER) ?: deviceProfile.tier.name
         val coreFile = File(applicationInfo.nativeLibraryDir, "libppsspp_libretro.so")
         val saveStateFile = repo.getSaveStateFile(gameName)
 
@@ -155,10 +165,11 @@ class EmulationActivity : ComponentActivity() {
         if (canRunNative) {
             try {
                 engineRunning = true
-                LibretroNative.setMaxFboSize(
-                    deviceProfile.recommendedFboWidth,
-                    deviceProfile.recommendedFboHeight
-                )
+                // Size FBO tightly to selected internal resolution to prevent Mali TBDR bandwidth stalls
+                val (resW, resH) = parseResolution(resolution)
+                val fboW = resW.coerceAtMost(deviceProfile.recommendedFboWidth)
+                val fboH = resH.coerceAtMost(deviceProfile.recommendedFboHeight)
+                LibretroNative.setMaxFboSize(fboW, fboH)
                 LibretroNative.configure(
                     corePath = coreFile.absolutePath,
                     gamePath = gamePath,
@@ -168,14 +179,45 @@ class EmulationActivity : ComponentActivity() {
                     linearFilter = linearFilter
                 )
                 val isAutoFs = frameskip == "auto"
-                LibretroNative.setCoreVar("ppsspp_rendering_mode", renderingMode)
+                val gameSizeBytes = File(gamePath).length()
+                val safeCacheIso = cacheIsoInRam &&
+                    deviceProfile.totalRamGb >= 5.0f &&
+                    gameSizeBytes in 1L..(1400L * 1024L * 1024L)
+
+                LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
+                LibretroNative.setCoreVar(
+                    "ppsspp_rendering_mode",
+                    if (renderingMode.contains("skip", ignoreCase = true)) "nonbuffered" else "buffered"
+                )
                 LibretroNative.setCoreVar("ppsspp_internal_resolution", resolution)
                 LibretroNative.setCoreVar("ppsspp_frameskip", if (isAutoFs) "1" else frameskip)
                 LibretroNative.setCoreVar("ppsspp_auto_frameskip", if (isAutoFs || frameskip != "0") "enabled" else "disabled")
-                LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
+                LibretroNative.setCoreVar("ppsspp_io_timing_method", "fast")
+                LibretroNative.setCoreVar("ppsspp_separate_io_thread", "enabled")
+                LibretroNative.setCoreVar("ppsspp_cache_iso", if (safeCacheIso) "enabled" else "disabled")
+                LibretroNative.setCoreVar("ppsspp_lazy_texture_caching", if (lazyTexCache) "enabled" else "disabled")
+                LibretroNative.setCoreVar("ppsspp_retain_changed_textures", "enabled")
+                LibretroNative.setCoreVar("ppsspp_disable_slow_framebuffer_effects", if (disableSlowEffects) "enabled" else "disabled")
+                LibretroNative.setCoreVar(
+                    "ppsspp_lower_resolution_for_effects",
+                    when {
+                        disableSlowEffects -> "aggressive"
+                        deviceTier == "BALANCED" -> "balanced"
+                        else -> "off"
+                    }
+                )
+                LibretroNative.setCoreVar("ppsspp_block_transfer_gpu", "enabled")
+                LibretroNative.setCoreVar("ppsspp_unsafe_func_replacements", "enabled")
+                LibretroNative.setCoreVar("ppsspp_software_skinning", if (swSkinning) "enabled" else "disabled")
                 LibretroNative.setCoreVar("ppsspp_gpu_hardware_transform", if (hwTransform) "enabled" else "disabled")
                 LibretroNative.setCoreVar("ppsspp_vertex_cache", if (vertexCache) "enabled" else "disabled")
                 LibretroNative.setCoreVar("ppsspp_fast_memory", if (fastMemory) "enabled" else "disabled")
+                LibretroNative.setCoreVar("ppsspp_ignore_bad_memory_access", "enabled")
+                LibretroNative.setCoreVar("ppsspp_spline_quality", if (deviceTier == "HIGH") "medium" else "low")
+                LibretroNative.setCoreVar("ppsspp_texture_filtering", if (linearFilter) "auto" else "nearest")
+                LibretroNative.setCoreVar("ppsspp_texture_scaling_level", "off")
+                LibretroNative.setCoreVar("ppsspp_texture_anisotropic_filtering", if (deviceTier == "HIGH") "4x" else "off")
+                LibretroNative.setCoreVar("ppsspp_button_preference", "cross")
             } catch (t: Throwable) {
                 engineRunning = false
                 Toast.makeText(
@@ -528,7 +570,14 @@ class EmulationActivity : ComponentActivity() {
         return super.onGenericMotionEvent(event)
     }
 
-    private fun deadzone(v: Float): Float = if (abs(v) < 0.12f) 0f else v.coerceIn(-1f, 1f)
+    private fun parseResolution(resolution: String): Pair<Int, Int> {
+        val parts = resolution.lowercase().split('x')
+        val w = parts.getOrNull(0)?.trim()?.toIntOrNull() ?: 480
+        val h = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 272
+        return w.coerceIn(480, 1920) to h.coerceIn(272, 1088)
+    }
+
+    private fun deadzone(v: Float): Float = if (abs(v) < 0.08f) 0f else v.coerceIn(-1f, 1f)
 
     private fun mapKeyToRetroId(keyCode: Int): Int = when (keyCode) {
         KeyEvent.KEYCODE_BUTTON_A -> LibretroNative.BTN_CROSS

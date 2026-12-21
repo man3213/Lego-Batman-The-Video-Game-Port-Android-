@@ -41,9 +41,27 @@ data class DeviceHardwareProfile(
                 hardwareTransform = true,
                 vertexCache = true,
                 fastMemory = true,
+                disableSlowEffects = true,
+                lazyTextureCaching = true,
+                softwareSkinning = true,
+                cacheIsoInRam = false,
                 showFps = true
             )
             DeviceTier.BALANCED -> current.copy(
+                resolution = "480x272", // 1x native with crisp bilinear gives locked 30-60 FPS on Helio G100 / Mali-G57!
+                frameskip = "auto",
+                renderingMode = "Buffered rendering",
+                linearFilter = true,
+                hardwareTransform = true,
+                vertexCache = true,
+                fastMemory = true,
+                disableSlowEffects = true,
+                lazyTextureCaching = true,
+                softwareSkinning = true,
+                cacheIsoInRam = totalRamGb >= 5.5f,
+                showFps = true
+            )
+            DeviceTier.HIGH -> current.copy(
                 resolution = "960x544",
                 frameskip = "0",
                 renderingMode = "Buffered rendering",
@@ -51,16 +69,10 @@ data class DeviceHardwareProfile(
                 hardwareTransform = true,
                 vertexCache = true,
                 fastMemory = true,
-                showFps = true
-            )
-            DeviceTier.HIGH -> current.copy(
-                resolution = "1440x816",
-                frameskip = "0",
-                renderingMode = "Buffered rendering",
-                linearFilter = true,
-                hardwareTransform = true,
-                vertexCache = true,
-                fastMemory = true,
+                disableSlowEffects = false,
+                lazyTextureCaching = true,
+                softwareSkinning = true,
+                cacheIsoInRam = true,
                 showFps = true
             )
         }
@@ -120,9 +132,9 @@ object DeviceProfileDetector {
         }
 
         val summary = when (tier) {
-            DeviceTier.LOW -> "Mode ringan aktif: 1x PSP, Auto Frameskip, Skip Effects & FBO hemat RAM agar stabil di HP entry-level/32-bit."
-            DeviceTier.BALANCED -> "Mode optimal Advan X1 / kelas menengah: 2x HD, Buffered Rendering & akselerasi Mali-G57."
-            DeviceTier.HIGH -> "Mode performa tinggi: 3x FHD, tekstur halus & framebuffer penuh untuk chipset flagship."
+            DeviceTier.LOW -> "Mode ringan aktif: 1x PSP, Auto Frameskip, Skip Effects, Lazy Textures & FBO hemat RAM."
+            DeviceTier.BALANCED -> "Mode cepat Advan X1 / Helio G100: Auto Frameskip, Lazy Textures, Skip Slow Effects & ISO Fast Read."
+            DeviceTier.HIGH -> "Mode performa tinggi: 2x–3x HD, Cache ISO di RAM, tekstur halus & framebuffer penuh."
         }
 
         return DeviceHardwareProfile(

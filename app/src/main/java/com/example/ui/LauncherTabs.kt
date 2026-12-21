@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Hd
@@ -88,6 +89,7 @@ import com.example.ui.theme.GothamTextSecondary
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusInfo
 import com.example.ui.theme.StatusSuccess
+import com.example.ui.theme.StatusWarning
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -99,6 +101,7 @@ fun GamesTab(
     onSearchChange: (String) -> Unit,
     onPlay: (ImportedGame) -> Unit,
     onDelete: (ImportedGame) -> Unit,
+    onMigrateGame: (ImportedGame) -> Unit,
     onPreviewPad: () -> Unit
 ) {
     var gameToDelete by remember { mutableStateOf<ImportedGame?>(null) }
@@ -258,7 +261,8 @@ fun GamesTab(
                 GameRowCard(
                     game = game,
                     onPlay = { onPlay(game) },
-                    onDeleteRequest = { gameToDelete = game }
+                    onDeleteRequest = { gameToDelete = game },
+                    onMigrate = { onMigrateGame(game) }
                 )
             }
         }
@@ -301,7 +305,8 @@ fun GamesTab(
 private fun GameRowCard(
     game: ImportedGame,
     onPlay: () -> Unit,
-    onDeleteRequest: () -> Unit
+    onDeleteRequest: () -> Unit,
+    onMigrate: () -> Unit
 ) {
     val dateFormat = remember { SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()) }
 
@@ -339,6 +344,9 @@ private fun GameRowCard(
                     if (game.hasSaveState) {
                         StatusPill(label = "STATE", color = StatusSuccess)
                     }
+                    if (game.isSlowStorage) {
+                        StatusPill(label = "SLOW", color = StatusWarning)
+                    }
                 }
                 if (game.lastPlayedMs > 0L) {
                     Spacer(Modifier.height(4.dp))
@@ -347,6 +355,32 @@ private fun GameRowCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = GothamTextMuted
                     )
+                }
+                if (game.isSlowStorage) {
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = onMigrate,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("migrate_game_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            tint = StatusWarning,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Percepat Baca File",
+                            color = StatusWarning,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
             Spacer(Modifier.width(6.dp))
@@ -460,7 +494,7 @@ fun GraphicsTab(
         item {
             SettingSectionCard(
                 title = "Preset Manual (Semua Kelas HP)",
-                subtitle = "Hemat (di bawah Advan X1) • Optimal (Advan X1) • Tajam (flagship di atasnya)."
+                subtitle = "Hemat (HP ringan) • Optimal (Advan X1 lancar) • Tajam (2x HD / HP flagship)."
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -468,9 +502,9 @@ fun GraphicsTab(
                 ) {
                     PresetButton(
                         title = "Hemat",
-                        sub = "1x PSP",
+                        sub = "1x Skip FX",
                         icon = Icons.Rounded.BatteryChargingFull,
-                        active = settings.resolution == "480x272",
+                        active = settings.resolution == "480x272" && settings.renderingMode == "Skip buffer effects",
                         onClick = { onApplyPreset("battery") },
                         modifier = Modifier
                             .weight(1f)
@@ -478,9 +512,9 @@ fun GraphicsTab(
                     )
                     PresetButton(
                         title = "Optimal",
-                        sub = "2x HD",
+                        sub = "1x Lancar",
                         icon = Icons.Rounded.Speed,
-                        active = settings.resolution == "960x544",
+                        active = settings.resolution == "480x272" && settings.renderingMode != "Skip buffer effects",
                         onClick = { onApplyPreset("balanced") },
                         modifier = Modifier
                             .weight(1f)
@@ -488,9 +522,9 @@ fun GraphicsTab(
                     )
                     PresetButton(
                         title = "Tajam",
-                        sub = "3x FHD",
+                        sub = "2x HD",
                         icon = Icons.Rounded.Hd,
-                        active = settings.resolution == "1440x816",
+                        active = settings.resolution == "960x544" || settings.resolution == "1440x816",
                         onClick = { onApplyPreset("sharp") },
                         modifier = Modifier
                             .weight(1f)
@@ -503,7 +537,7 @@ fun GraphicsTab(
         item {
             SettingSectionCard(
                 title = "Resolusi Render Internal",
-                subtitle = "2x HD (960×544) paling seimbang untuk Mali-G57."
+                subtitle = "1x PSP paling stabil 30–60 FPS di Mali-G57; pilih 2x HD jika FPS sudah aman."
             ) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("480x272" to "1x (PSP)", "960x544" to "2x HD", "1440x816" to "3x FHD").forEach { (res, label) ->
@@ -588,6 +622,30 @@ fun GraphicsTab(
                     subtitle = "Akses memori lebih cepat untuk CPU ARM64.",
                     checked = settings.fastMemory,
                     onCheckedChange = { onSave(settings.copy(fastMemory = it)) }
+                )
+                SettingSwitchRow(
+                    title = "Matikan Efek Berat (Boost FPS)",
+                    subtitle = "Lewati efek framebuffer lambat yang bikin FPS drop.",
+                    checked = settings.disableSlowEffects,
+                    onCheckedChange = { onSave(settings.copy(disableSlowEffects = it)) }
+                )
+                SettingSwitchRow(
+                    title = "Lazy Texture Caching",
+                    subtitle = "Hemat bandwidth GPU Mali saat memuat tekstur berulang.",
+                    checked = settings.lazyTextureCaching,
+                    onCheckedChange = { onSave(settings.copy(lazyTextureCaching = it)) }
+                )
+                SettingSwitchRow(
+                    title = "Software Skinning (LEGO)",
+                    subtitle = "Optimasi khusus animasi karakter LEGO agar lebih ringan.",
+                    checked = settings.softwareSkinning,
+                    onCheckedChange = { onSave(settings.copy(softwareSkinning = it)) }
+                )
+                SettingSwitchRow(
+                    title = "Cache ISO di RAM (Cepat, RAM ≥ 5 GB)",
+                    subtitle = "Kurangi lag loading & audio putus saat baca file game.",
+                    checked = settings.cacheIsoInRam,
+                    onCheckedChange = { onSave(settings.copy(cacheIsoInRam = it)) }
                 )
                 SettingSwitchRow(
                     title = "Tampilkan FPS Overlay",

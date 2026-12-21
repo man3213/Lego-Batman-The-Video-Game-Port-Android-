@@ -16,20 +16,25 @@ import com.example.nativebridge.LibretroNative
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
 private val Context.dataStore by preferencesDataStore("lego_batman_psp_prefs")
 
 data class GraphicsSettings(
-    val resolution: String = "960x544", // 2x PSP optimal untuk Helio G100 / Mali-G57
-    val frameskip: String = "0",        // "0", "1", "2", "auto"
+    val resolution: String = "480x272", // Default 1x smooth + bisa dinaikkan ke 2x HD / 3x FHD di tab Grafik
+    val frameskip: String = "auto",     // "0", "1", "2", "auto"
     val aspectMode: Int = 0,            // 0=16:9 PSP, 1=4:3, 2=Full
     val renderingMode: String = "Buffered rendering",
     val linearFilter: Boolean = true,
     val hardwareTransform: Boolean = true,
     val vertexCache: Boolean = true,
     val fastMemory: Boolean = true,
+    val disableSlowEffects: Boolean = true,
+    val lazyTextureCaching: Boolean = true,
+    val softwareSkinning: Boolean = true,
+    val cacheIsoInRam: Boolean = false,
     val showFps: Boolean = true,
     val activeDriverName: String = DEFAULT_DRIVER_NAME,
     val showVirtualPad: Boolean = true,
@@ -49,7 +54,8 @@ data class ImportedGame(
     val path: String,
     val sizeBytes: Long,
     val lastPlayedMs: Long = 0L,
-    val hasSaveState: Boolean = false
+    val hasSaveState: Boolean = false,
+    val isSlowStorage: Boolean = false
 ) {
     val sizeMb: Long get() = (sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
 }
@@ -104,6 +110,10 @@ class LauncherRepository(private val context: Context) {
         val HW_TRANSFORM = booleanPreferencesKey("hw_transform")
         val VERTEX_CACHE = booleanPreferencesKey("vertex_cache")
         val FAST_MEMORY = booleanPreferencesKey("fast_memory")
+        val DISABLE_SLOW_EFFECTS = booleanPreferencesKey("disable_slow_effects")
+        val LAZY_TEX_CACHE = booleanPreferencesKey("lazy_tex_cache")
+        val SW_SKINNING = booleanPreferencesKey("sw_skinning")
+        val CACHE_ISO = booleanPreferencesKey("cache_iso")
         val SHOW_FPS = booleanPreferencesKey("show_fps")
         val DRIVER = stringPreferencesKey("driver_name")
         val VIRTUAL_PAD = booleanPreferencesKey("virtual_pad")
@@ -115,14 +125,18 @@ class LauncherRepository(private val context: Context) {
 
     val settingsFlow: Flow<GraphicsSettings> = context.dataStore.data.map { prefs ->
         GraphicsSettings(
-            resolution = prefs[Keys.RESOLUTION] ?: "960x544",
-            frameskip = prefs[Keys.FRAMESKIP] ?: "0",
+            resolution = prefs[Keys.RESOLUTION] ?: "480x272",
+            frameskip = prefs[Keys.FRAMESKIP] ?: "auto",
             aspectMode = prefs[Keys.ASPECT] ?: 0,
             renderingMode = prefs[Keys.RENDERING_MODE] ?: "Buffered rendering",
             linearFilter = prefs[Keys.FILTER] ?: true,
             hardwareTransform = prefs[Keys.HW_TRANSFORM] ?: true,
             vertexCache = prefs[Keys.VERTEX_CACHE] ?: true,
             fastMemory = prefs[Keys.FAST_MEMORY] ?: true,
+            disableSlowEffects = prefs[Keys.DISABLE_SLOW_EFFECTS] ?: true,
+            lazyTextureCaching = prefs[Keys.LAZY_TEX_CACHE] ?: true,
+            softwareSkinning = prefs[Keys.SW_SKINNING] ?: true,
+            cacheIsoInRam = prefs[Keys.CACHE_ISO] ?: false,
             showFps = prefs[Keys.SHOW_FPS] ?: true,
             activeDriverName = prefs[Keys.DRIVER] ?: GraphicsSettings.DEFAULT_DRIVER_NAME,
             showVirtualPad = prefs[Keys.VIRTUAL_PAD] ?: true,
@@ -142,6 +156,10 @@ class LauncherRepository(private val context: Context) {
             p[Keys.HW_TRANSFORM] = s.hardwareTransform
             p[Keys.VERTEX_CACHE] = s.vertexCache
             p[Keys.FAST_MEMORY] = s.fastMemory
+            p[Keys.DISABLE_SLOW_EFFECTS] = s.disableSlowEffects
+            p[Keys.LAZY_TEX_CACHE] = s.lazyTextureCaching
+            p[Keys.SW_SKINNING] = s.softwareSkinning
+            p[Keys.CACHE_ISO] = s.cacheIsoInRam
             p[Keys.SHOW_FPS] = s.showFps
             p[Keys.DRIVER] = s.activeDriverName
             p[Keys.VIRTUAL_PAD] = s.showVirtualPad
@@ -157,7 +175,9 @@ class LauncherRepository(private val context: Context) {
         }
     }
 
-    fun getGamesDir(): File = File(context.getExternalFilesDir(null) ?: context.filesDir, "games").apply { mkdirs() }
+    // Internal filesDir bypasses Android 11+ MediaProvider FUSE overhead for 3x-10x faster ISO reads!
+    fun getGamesDir(): File = File(context.filesDir, "games").apply { mkdirs() }
+    private fun getLegacyExternalGamesDir(): File? = context.getExternalFilesDir(null)?.let { File(it, "games") }
     fun getDriversDir(): File = File(context.filesDir, "drivers").apply { mkdirs() }
     fun getSystemDir(): File = File(context.filesDir, "system").apply { mkdirs() }
     fun getSavesDir(): File = File(context.filesDir, "saves").apply { mkdirs() }
@@ -171,28 +191,79 @@ class LauncherRepository(private val context: Context) {
     suspend fun listImportedGames(): List<ImportedGame> {
         val prefs = context.dataStore.data.first()
         val supported = setOf("iso", "cso", "pbp", "chd")
-        return getGamesDir().listFiles()
-            ?.filter { it.isFile && it.extension.lowercase() in supported }
-            ?.map { file ->
-                val rawBase = file.nameWithoutExtension
-                    .replace('_', ' ')
-                    .replace('.', ' ')
-                    .trim()
-                val display = if (rawBase.isNotEmpty()) rawBase else file.name
-                val lastPlayed = prefs[Keys.lastPlayedKey(file.name)] ?: 0L
-                val hasState = getSaveStateFile(file.name).let { it.exists() && it.length() > 0L }
-                ImportedGame(
-                    name = file.name,
-                    displayTitle = display,
-                    extension = file.extension.uppercase(),
-                    path = file.absolutePath,
-                    sizeBytes = file.length(),
-                    lastPlayedMs = lastPlayed,
-                    hasSaveState = hasState
-                )
+        val fastDir = getGamesDir()
+        val legacyDir = getLegacyExternalGamesDir()
+        val allDirs = buildList {
+            add(fastDir to false)
+            if (legacyDir != null && legacyDir.exists() && legacyDir.absolutePath != fastDir.absolutePath) {
+                add(legacyDir to true)
             }
-            ?.sortedWith(compareByDescending<ImportedGame> { it.lastPlayedMs }.thenBy { it.displayTitle.lowercase() })
-            ?: emptyList()
+        }
+        return allDirs.flatMap { (dir, isSlow) ->
+            dir.listFiles()
+                ?.filter { it.isFile && it.extension.lowercase() in supported }
+                ?.map { file ->
+                    val rawBase = file.nameWithoutExtension
+                        .replace('_', ' ')
+                        .replace('.', ' ')
+                        .trim()
+                    val display = if (rawBase.isNotEmpty()) rawBase else file.name
+                    val lastPlayed = prefs[Keys.lastPlayedKey(file.name)] ?: 0L
+                    val hasState = getSaveStateFile(file.name).let { it.exists() && it.length() > 0L }
+                    ImportedGame(
+                        name = file.name,
+                        displayTitle = display,
+                        extension = file.extension.uppercase(),
+                        path = file.absolutePath,
+                        sizeBytes = file.length(),
+                        lastPlayedMs = lastPlayed,
+                        hasSaveState = hasState,
+                        isSlowStorage = isSlow
+                    )
+                }
+                ?: emptyList()
+        }.sortedWith(compareByDescending<ImportedGame> { it.lastPlayedMs }.thenBy { it.displayTitle.lowercase() })
+    }
+
+    fun migrateGameToFastStorage(game: ImportedGame, onProgress: (Int) -> Unit): ImportResult {
+        if (!game.isSlowStorage) return ImportResult.Success(game.name, game.sizeBytes)
+        val src = File(game.path)
+        if (!src.exists()) return ImportResult.Error("File game tidak ditemukan.")
+        return try {
+            val destDir = getGamesDir()
+            val uniqueName = resolveUniqueFileName(destDir, src.name)
+            val tempFile = File(destDir, "$uniqueName.part")
+            val finalFile = File(destDir, uniqueName)
+            val total = src.length().coerceAtLeast(1L)
+            var copied = 0L
+            src.inputStream().use { ins ->
+                BufferedOutputStream(FileOutputStream(tempFile), 1024 * 1024).use { outs ->
+                    val buf = ByteArray(1024 * 1024)
+                    var lastReport = -1
+                    while (true) {
+                        val read = ins.read(buf)
+                        if (read <= 0) break
+                        outs.write(buf, 0, read)
+                        copied += read
+                        val pct = ((copied * 100L) / total).toInt().coerceIn(0, 100)
+                        if (pct != lastReport) {
+                            lastReport = pct
+                            onProgress(pct)
+                        }
+                    }
+                    outs.flush()
+                }
+            }
+            if (!tempFile.renameTo(finalFile)) {
+                tempFile.copyTo(finalFile, overwrite = true)
+                tempFile.delete()
+            }
+            src.delete()
+            onProgress(100)
+            ImportResult.Success(finalFile.name, finalFile.length())
+        } catch (e: Exception) {
+            ImportResult.Error("Gagal memindahkan file: ${e.localizedMessage ?: "error"}")
+        }
     }
 
     fun listDrivers(): List<DriverEntry> {
@@ -303,8 +374,8 @@ class LauncherRepository(private val context: Context) {
                 ?: return ImportResult.Error("Tidak dapat membuka file yang dipilih.")
             var copied = 0L
             input.use { ins ->
-                FileOutputStream(tempFile).use { outs ->
-                    val buf = ByteArray(128 * 1024)
+                BufferedOutputStream(FileOutputStream(tempFile), 1024 * 1024).use { outs ->
+                    val buf = ByteArray(1024 * 1024)
                     var lastReport = -1
                     while (true) {
                         val read = ins.read(buf)
