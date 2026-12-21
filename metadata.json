@@ -1,0 +1,6 @@
+{
+  "name": "LEGO Batman PSP",
+  "description": "ARM64 PSP game launcher tuned for MediaTek Helio G100 / Mali-G57 with PPSSPP Libretro bridge, custom driver manager, Bluetooth gamepad tester, virtual PSP controls, and GitHub Actions APK build workflow.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

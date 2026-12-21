@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">LEGO Batman PSP</string>
+    <string name="app_subtitle">ARM64 PSP Launcher</string>
+    <string name="tab_games">Game</string>
+    <string name="tab_graphics">Grafik</string>
+    <string name="tab_drivers">Driver</string>
+    <string name="tab_gamepad">Gamepad</string>
+    <string name="action_add_game">Tambah File Game PSP (.iso / .cso)</string>
+    <string name="action_play">MAIN</string>
+    <string name="action_cancel">Batal</string>
+    <string name="action_delete">Hapus</string>
+    <string name="action_resume">Lanjut Main</string>
+    <string name="action_exit_launcher">Keluar ke Launcher</string>
+    <string name="action_save_state">Simpan State</string>
+    <string name="action_load_state">Muat State</string>
+    <string name="action_reset_game">Reset Game</string>
+    <string name="action_import_driver">Import Custom Driver (.zip / .adpkg)</string>
+    <string name="empty_games_title">Belum ada file game</string>
+    <string name="empty_games_desc">Pilih file game PSP (.iso, .cso, .pbp, atau .chd) dari penyimpanan HP Anda untuk mulai bermain.</string>
+    <string name="engine_missing_title">Core PPSSPP Belum Terpasang di Build Ini</string>
+    <string name="engine_missing_desc">Push proyek ini ke GitHub agar GitHub Actions otomatis mengunduh libppsspp_libretro.so (arm64-v8a), aset PPSSPP.zip, dan merakit libretrobridge.so menjadi APK siap main.</string>
+    <string name="cd_app_logo">Logo LEGO Batman PSP</string>
+    <string name="cd_game_cover">Cover game PSP</string>
+    <string name="cd_background">Latar malam kota gothic</string>
+    <string name="cd_menu">Menu emulasi</string>
+</resources>

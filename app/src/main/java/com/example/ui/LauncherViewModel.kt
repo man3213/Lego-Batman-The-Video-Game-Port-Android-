@@ -1,0 +1,244 @@
+package com.example.ui
+
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.DriverEntry
+import com.example.data.EngineStatus
+import com.example.data.GamepadDeviceInfo
+import com.example.data.GraphicsSettings
+import com.example.data.ImportResult
+import com.example.data.ImportedGame
+import com.example.data.LauncherRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class LauncherUiState(
+    val selectedTab: Int = 0,
+    val games: List<ImportedGame> = emptyList(),
+    val drivers: List<DriverEntry> = emptyList(),
+    val engineStatus: EngineStatus = EngineStatus(
+        bridgeLoaded = false,
+        corePresent = false,
+        assetsReady = false,
+        glesVersion = "3.0",
+        supportedAbis = "arm64-v8a",
+        coreSizeMb = 0f
+    ),
+    val searchQuery: String = "",
+    val importProgress: Int? = null,
+    val importLabel: String = "",
+    val savesUsageKb: Long = 0L,
+    val connectedPads: List<GamepadDeviceInfo> = emptyList(),
+    val statusMessage: String? = null
+)
+
+class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
+
+    val settings: StateFlow<GraphicsSettings> = repo.settingsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = GraphicsSettings()
+    )
+
+    private val _uiState = MutableStateFlow(LauncherUiState())
+    val uiState: StateFlow<LauncherUiState> = _uiState.asStateFlow()
+
+    init {
+        refreshAll()
+    }
+
+    fun refreshAll() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repo.ensurePpssppSystemAssets() }
+            val games = withContext(Dispatchers.IO) { repo.listImportedGames() }
+            val drivers = withContext(Dispatchers.IO) { repo.listDrivers() }
+            val engine = withContext(Dispatchers.IO) { repo.inspectEngineStatus() }
+            val savesKb = withContext(Dispatchers.IO) { repo.getSavesUsageBytes() / 1024L }
+            _uiState.update {
+                it.copy(
+                    games = games,
+                    drivers = drivers,
+                    engineStatus = engine,
+                    savesUsageKb = savesKb
+                )
+            }
+        }
+    }
+
+    fun selectTab(index: Int) {
+        _uiState.update { it.copy(selectedTab = index) }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun updateConnectedPads(pads: List<GamepadDeviceInfo>) {
+        _uiState.update { it.copy(connectedPads = pads) }
+    }
+
+    fun clearMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    fun saveSettings(updated: GraphicsSettings) {
+        viewModelScope.launch { repo.saveSettings(updated) }
+    }
+
+    fun applyGraphicsPreset(preset: String) {
+        val current = settings.value
+        val updated = when (preset) {
+            "battery" -> current.copy(
+                resolution = "480x272",
+                frameskip = "1",
+                renderingMode = "Skip buffer effects",
+                linearFilter = false,
+                hardwareTransform = true,
+                vertexCache = true,
+                fastMemory = true
+            )
+            "sharp" -> current.copy(
+                resolution = "1440x816",
+                frameskip = "0",
+                renderingMode = "Buffered rendering",
+                linearFilter = true,
+                hardwareTransform = true,
+                vertexCache = true,
+                fastMemory = true
+            )
+            else -> current.copy( // balanced (Helio G100 / Mali-G57 recommended)
+                resolution = "960x544",
+                frameskip = "0",
+                renderingMode = "Buffered rendering",
+                linearFilter = true,
+                hardwareTransform = true,
+                vertexCache = true,
+                fastMemory = true
+            )
+        }
+        saveSettings(updated)
+        val label = when (preset) {
+            "battery" -> "Preset Hemat Baterai (1x PSP) diterapkan"
+            "sharp" -> "Preset Tajam (3x FHD) diterapkan"
+            else -> "Preset Optimal Helio G100 (2x HD) diterapkan"
+        }
+        _uiState.update { it.copy(statusMessage = label) }
+    }
+
+    fun importGame(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(importProgress = 0, importLabel = "Menyalin file game PSP...") }
+            val result = withContext(Dispatchers.IO) {
+                repo.importGameFromUri(uri) { pct ->
+                    _uiState.update { it.copy(importProgress = pct) }
+                }
+            }
+            val games = withContext(Dispatchers.IO) { repo.listImportedGames() }
+            val msg = when (result) {
+                is ImportResult.Success -> "Berhasil menambahkan ${result.fileName}"
+                is ImportResult.Error -> result.message
+            }
+            _uiState.update {
+                it.copy(
+                    importProgress = null,
+                    importLabel = "",
+                    games = games,
+                    statusMessage = msg
+                )
+            }
+        }
+    }
+
+    fun deleteGame(game: ImportedGame) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repo.deleteGame(game) }
+            val games = withContext(Dispatchers.IO) { repo.listImportedGames() }
+            val savesKb = withContext(Dispatchers.IO) { repo.getSavesUsageBytes() / 1024L }
+            _uiState.update {
+                it.copy(
+                    games = games,
+                    savesUsageKb = savesKb,
+                    statusMessage = "Game ${game.displayTitle} dihapus"
+                )
+            }
+        }
+    }
+
+    fun markGamePlayed(fileName: String) {
+        viewModelScope.launch {
+            repo.markGamePlayed(fileName)
+        }
+    }
+
+    fun importDriver(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(importProgress = 0, importLabel = "Mengimpor custom driver...") }
+            val result = withContext(Dispatchers.IO) {
+                repo.importDriverFromUri(uri) { pct ->
+                    _uiState.update { it.copy(importProgress = pct) }
+                }
+            }
+            val drivers = withContext(Dispatchers.IO) { repo.listDrivers() }
+            val msg = when (result) {
+                is ImportResult.Success -> {
+                    repo.saveSettings(settings.value.copy(activeDriverName = result.fileName))
+                    "Driver diimpor & dipilih: ${result.fileName}"
+                }
+                is ImportResult.Error -> result.message
+            }
+            _uiState.update {
+                it.copy(
+                    importProgress = null,
+                    importLabel = "",
+                    drivers = drivers,
+                    statusMessage = msg
+                )
+            }
+        }
+    }
+
+    fun selectDriver(name: String) {
+        saveSettings(settings.value.copy(activeDriverName = name))
+    }
+
+    fun deleteDriver(driver: DriverEntry) {
+        viewModelScope.launch {
+            val wasActive = settings.value.activeDriverName == driver.name
+            withContext(Dispatchers.IO) { repo.deleteDriver(driver) }
+            if (wasActive) {
+                repo.saveSettings(settings.value.copy(activeDriverName = GraphicsSettings.DEFAULT_DRIVER_NAME))
+            }
+            val drivers = withContext(Dispatchers.IO) { repo.listDrivers() }
+            _uiState.update {
+                it.copy(
+                    drivers = drivers,
+                    statusMessage = "Driver ${driver.name} dihapus"
+                )
+            }
+        }
+    }
+
+    fun clearAllSaveStates() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repo.clearAllSaveStates() }
+            refreshAll()
+            _uiState.update { it.copy(statusMessage = "Semua save state telah dibersihkan") }
+        }
+    }
+
+    class Factory(private val repo: LauncherRepository) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return LauncherViewModel(repo) as T
+        }
+    }
+}

@@ -1,0 +1,378 @@
+package com.example.data
+
+import android.app.ActivityManager
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.nativebridge.LibretroNative
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import java.io.File
+import java.io.FileOutputStream
+
+private val Context.dataStore by preferencesDataStore("lego_batman_psp_prefs")
+
+data class GraphicsSettings(
+    val resolution: String = "960x544", // 2x PSP optimal untuk Helio G100 / Mali-G57
+    val frameskip: String = "0",        // "0", "1", "2", "auto"
+    val aspectMode: Int = 0,            // 0=16:9 PSP, 1=4:3, 2=Full
+    val renderingMode: String = "Buffered rendering",
+    val linearFilter: Boolean = true,
+    val hardwareTransform: Boolean = true,
+    val vertexCache: Boolean = true,
+    val fastMemory: Boolean = true,
+    val showFps: Boolean = true,
+    val activeDriverName: String = DEFAULT_DRIVER_NAME,
+    val showVirtualPad: Boolean = true,
+    val padOpacity: Float = 0.72f,
+    val padScale: Float = 1.0f,
+    val hapticFeedback: Boolean = true
+) {
+    companion object {
+        const val DEFAULT_DRIVER_NAME = "System Mali-G57 (Default)"
+    }
+}
+
+data class ImportedGame(
+    val name: String,
+    val displayTitle: String,
+    val extension: String,
+    val path: String,
+    val sizeBytes: Long,
+    val lastPlayedMs: Long = 0L,
+    val hasSaveState: Boolean = false
+) {
+    val sizeMb: Long get() = (sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
+}
+
+data class DriverEntry(
+    val name: String,
+    val isBuiltIn: Boolean,
+    val sizeBytes: Long = 0L,
+    val path: String? = null
+)
+
+data class EngineStatus(
+    val bridgeLoaded: Boolean,
+    val corePresent: Boolean,
+    val assetsReady: Boolean,
+    val glesVersion: String,
+    val supportedAbis: String,
+    val coreSizeMb: Float,
+    val bridgeError: String? = null
+) {
+    val isPlayable: Boolean get() = bridgeLoaded && corePresent
+}
+
+data class GamepadDeviceInfo(
+    val id: Int,
+    val name: String,
+    val vendorId: Int,
+    val productId: Int
+)
+
+data class GamepadLiveState(
+    val pressedButtons: Set<String> = emptySet(),
+    val analogX: Float = 0f,
+    val analogY: Float = 0f,
+    val hatX: Float = 0f,
+    val hatY: Float = 0f
+)
+
+sealed interface ImportResult {
+    data class Success(val fileName: String, val sizeBytes: Long) : ImportResult
+    data class Error(val message: String) : ImportResult
+}
+
+class LauncherRepository(private val context: Context) {
+
+    private object Keys {
+        val RESOLUTION = stringPreferencesKey("resolution")
+        val FRAMESKIP = stringPreferencesKey("frameskip")
+        val ASPECT = intPreferencesKey("aspect")
+        val RENDERING_MODE = stringPreferencesKey("rendering_mode")
+        val FILTER = booleanPreferencesKey("linear_filter")
+        val HW_TRANSFORM = booleanPreferencesKey("hw_transform")
+        val VERTEX_CACHE = booleanPreferencesKey("vertex_cache")
+        val FAST_MEMORY = booleanPreferencesKey("fast_memory")
+        val SHOW_FPS = booleanPreferencesKey("show_fps")
+        val DRIVER = stringPreferencesKey("driver_name")
+        val VIRTUAL_PAD = booleanPreferencesKey("virtual_pad")
+        val PAD_OPACITY = floatPreferencesKey("pad_opacity")
+        val PAD_SCALE = floatPreferencesKey("pad_scale")
+        val HAPTIC = booleanPreferencesKey("haptic_feedback")
+        fun lastPlayedKey(name: String) = longPreferencesKey("last_played_${name.hashCode()}")
+    }
+
+    val settingsFlow: Flow<GraphicsSettings> = context.dataStore.data.map { prefs ->
+        GraphicsSettings(
+            resolution = prefs[Keys.RESOLUTION] ?: "960x544",
+            frameskip = prefs[Keys.FRAMESKIP] ?: "0",
+            aspectMode = prefs[Keys.ASPECT] ?: 0,
+            renderingMode = prefs[Keys.RENDERING_MODE] ?: "Buffered rendering",
+            linearFilter = prefs[Keys.FILTER] ?: true,
+            hardwareTransform = prefs[Keys.HW_TRANSFORM] ?: true,
+            vertexCache = prefs[Keys.VERTEX_CACHE] ?: true,
+            fastMemory = prefs[Keys.FAST_MEMORY] ?: true,
+            showFps = prefs[Keys.SHOW_FPS] ?: true,
+            activeDriverName = prefs[Keys.DRIVER] ?: GraphicsSettings.DEFAULT_DRIVER_NAME,
+            showVirtualPad = prefs[Keys.VIRTUAL_PAD] ?: true,
+            padOpacity = prefs[Keys.PAD_OPACITY] ?: 0.72f,
+            padScale = prefs[Keys.PAD_SCALE] ?: 1.0f,
+            hapticFeedback = prefs[Keys.HAPTIC] ?: true
+        )
+    }
+
+    suspend fun saveSettings(s: GraphicsSettings) {
+        context.dataStore.edit { p ->
+            p[Keys.RESOLUTION] = s.resolution
+            p[Keys.FRAMESKIP] = s.frameskip
+            p[Keys.ASPECT] = s.aspectMode
+            p[Keys.RENDERING_MODE] = s.renderingMode
+            p[Keys.FILTER] = s.linearFilter
+            p[Keys.HW_TRANSFORM] = s.hardwareTransform
+            p[Keys.VERTEX_CACHE] = s.vertexCache
+            p[Keys.FAST_MEMORY] = s.fastMemory
+            p[Keys.SHOW_FPS] = s.showFps
+            p[Keys.DRIVER] = s.activeDriverName
+            p[Keys.VIRTUAL_PAD] = s.showVirtualPad
+            p[Keys.PAD_OPACITY] = s.padOpacity
+            p[Keys.PAD_SCALE] = s.padScale
+            p[Keys.HAPTIC] = s.hapticFeedback
+        }
+    }
+
+    suspend fun markGamePlayed(fileName: String) {
+        context.dataStore.edit { p ->
+            p[Keys.lastPlayedKey(fileName)] = System.currentTimeMillis()
+        }
+    }
+
+    fun getGamesDir(): File = File(context.getExternalFilesDir(null) ?: context.filesDir, "games").apply { mkdirs() }
+    fun getDriversDir(): File = File(context.filesDir, "drivers").apply { mkdirs() }
+    fun getSystemDir(): File = File(context.filesDir, "system").apply { mkdirs() }
+    fun getSavesDir(): File = File(context.filesDir, "saves").apply { mkdirs() }
+    fun getStatesDir(): File = File(context.filesDir, "states").apply { mkdirs() }
+
+    fun getSaveStateFile(gameFileName: String): File {
+        val safeBase = gameFileName.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(getStatesDir(), "$safeBase.slot0.state")
+    }
+
+    suspend fun listImportedGames(): List<ImportedGame> {
+        val prefs = context.dataStore.data.first()
+        val supported = setOf("iso", "cso", "pbp", "chd")
+        return getGamesDir().listFiles()
+            ?.filter { it.isFile && it.extension.lowercase() in supported }
+            ?.map { file ->
+                val rawBase = file.nameWithoutExtension
+                    .replace('_', ' ')
+                    .replace('.', ' ')
+                    .trim()
+                val display = if (rawBase.isNotEmpty()) rawBase else file.name
+                val lastPlayed = prefs[Keys.lastPlayedKey(file.name)] ?: 0L
+                val hasState = getSaveStateFile(file.name).let { it.exists() && it.length() > 0L }
+                ImportedGame(
+                    name = file.name,
+                    displayTitle = display,
+                    extension = file.extension.uppercase(),
+                    path = file.absolutePath,
+                    sizeBytes = file.length(),
+                    lastPlayedMs = lastPlayed,
+                    hasSaveState = hasState
+                )
+            }
+            ?.sortedWith(compareByDescending<ImportedGame> { it.lastPlayedMs }.thenBy { it.displayTitle.lowercase() })
+            ?: emptyList()
+    }
+
+    fun listDrivers(): List<DriverEntry> {
+        val builtIn = DriverEntry(
+            name = GraphicsSettings.DEFAULT_DRIVER_NAME,
+            isBuiltIn = true
+        )
+        val custom = getDriversDir().listFiles()
+            ?.filter { it.isFile && it.extension.lowercase() in setOf("zip", "adpkg") }
+            ?.sortedBy { it.name.lowercase() }
+            ?.map {
+                DriverEntry(
+                    name = it.name,
+                    isBuiltIn = false,
+                    sizeBytes = it.length(),
+                    path = it.absolutePath
+                )
+            }
+            ?: emptyList()
+        return listOf(builtIn) + custom
+    }
+
+    fun deleteGame(game: ImportedGame): Boolean {
+        val stateFile = getSaveStateFile(game.name)
+        if (stateFile.exists()) stateFile.delete()
+        return File(game.path).delete()
+    }
+
+    fun deleteDriver(driver: DriverEntry): Boolean {
+        if (driver.isBuiltIn || driver.path == null) return false
+        return File(driver.path).delete()
+    }
+
+    fun getSavesUsageBytes(): Long {
+        val saves = getSavesDir().walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val states = getStatesDir().walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        return saves + states
+    }
+
+    fun clearAllSaveStates() {
+        getStatesDir().listFiles()?.forEach { if (it.isFile) it.delete() }
+    }
+
+    fun inspectEngineStatus(): EngineStatus {
+        val coreFile = File(context.applicationInfo.nativeLibraryDir, "libppsspp_libretro.so")
+        val atlasFile = File(getSystemDir(), "PPSSPP/ppge_atlas.zim")
+        val am = context.getSystemService(ActivityManager::class.java)
+        val glesVer = am?.deviceConfigurationInfo?.glEsVersion ?: "3.0"
+        val abis = Build.SUPPORTED_ABIS.joinToString(", ")
+        return EngineStatus(
+            bridgeLoaded = LibretroNative.isBridgeAvailable,
+            corePresent = coreFile.exists() && coreFile.length() > 0L,
+            assetsReady = atlasFile.exists(),
+            glesVersion = glesVer,
+            supportedAbis = abis,
+            coreSizeMb = if (coreFile.exists()) coreFile.length() / (1024f * 1024f) else 0f,
+            bridgeError = LibretroNative.loadError
+        )
+    }
+
+    fun getFileName(uri: Uri): String {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (c.moveToFirst() && idx >= 0) {
+                val n = c.getString(idx)
+                if (!n.isNullOrBlank()) return n
+            }
+        }
+        return "game_${System.currentTimeMillis()}.iso"
+    }
+
+    fun importGameFromUri(uri: Uri, onProgress: (Int) -> Unit): ImportResult {
+        val rawName = sanitizeFileName(getFileName(uri))
+        val ext = rawName.substringAfterLast('.', "").lowercase()
+        if (ext !in setOf("iso", "cso", "pbp", "chd")) {
+            return ImportResult.Error("Format .$ext tidak didukung. Pilih file .iso, .cso, .pbp, atau .chd.")
+        }
+        return copyUriToDir(uri, getGamesDir(), rawName, onProgress)
+    }
+
+    fun importDriverFromUri(uri: Uri, onProgress: (Int) -> Unit = {}): ImportResult {
+        val rawName = sanitizeFileName(getFileName(uri))
+        val ext = rawName.substringAfterLast('.', "").lowercase()
+        if (ext !in setOf("zip", "adpkg")) {
+            return ImportResult.Error("Format driver .$ext tidak didukung. Pilih file .zip atau .adpkg.")
+        }
+        return copyUriToDir(uri, getDriversDir(), rawName, onProgress)
+    }
+
+    private fun copyUriToDir(
+        uri: Uri,
+        destDir: File,
+        fileName: String,
+        onProgress: (Int) -> Unit
+    ): ImportResult {
+        return try {
+            val uniqueName = resolveUniqueFileName(destDir, fileName)
+            val tempFile = File(destDir, "$uniqueName.part")
+            val finalFile = File(destDir, uniqueName)
+            val total = try {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            } catch (_: Exception) {
+                -1L
+            }
+            val input = context.contentResolver.openInputStream(uri)
+                ?: return ImportResult.Error("Tidak dapat membuka file yang dipilih.")
+            var copied = 0L
+            input.use { ins ->
+                FileOutputStream(tempFile).use { outs ->
+                    val buf = ByteArray(128 * 1024)
+                    var lastReport = -1
+                    while (true) {
+                        val read = ins.read(buf)
+                        if (read <= 0) break
+                        outs.write(buf, 0, read)
+                        copied += read
+                        if (total > 0) {
+                            val pct = ((copied * 100L) / total).toInt().coerceIn(0, 100)
+                            if (pct != lastReport) {
+                                lastReport = pct
+                                onProgress(pct)
+                            }
+                        }
+                    }
+                    outs.flush()
+                }
+            }
+            if (!tempFile.renameTo(finalFile)) {
+                tempFile.copyTo(finalFile, overwrite = true)
+                tempFile.delete()
+            }
+            onProgress(100)
+            ImportResult.Success(finalFile.name, finalFile.length())
+        } catch (e: Exception) {
+            ImportResult.Error("Gagal menyalin file: ${e.localizedMessage ?: "error tidak diketahui"}")
+        }
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        return name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "file_${System.currentTimeMillis()}" }
+    }
+
+    private fun resolveUniqueFileName(dir: File, fileName: String): String {
+        var candidate = fileName
+        if (!File(dir, candidate).exists()) return candidate
+        val base = fileName.substringBeforeLast('.', fileName)
+        val ext = fileName.substringAfterLast('.', "")
+        var idx = 1
+        while (File(dir, candidate).exists()) {
+            candidate = if (ext.isNotEmpty()) "${base}_$idx.$ext" else "${base}_$idx"
+            idx++
+        }
+        return candidate
+    }
+
+    fun ensurePpssppSystemAssets(): Boolean {
+        val destRoot = File(getSystemDir(), "PPSSPP")
+        if (File(destRoot, "ppge_atlas.zim").exists()) return true
+        return try {
+            val topEntries = context.assets.list("system/PPSSPP") ?: return false
+            if (topEntries.isEmpty()) return false
+            copyAssetFolder("system/PPSSPP", destRoot)
+            File(destRoot, "ppge_atlas.zim").exists()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun copyAssetFolder(assetPath: String, destDir: File) {
+        val list = context.assets.list(assetPath) ?: return
+        if (list.isEmpty()) {
+            destDir.parentFile?.mkdirs()
+            context.assets.open(assetPath).use { input ->
+                FileOutputStream(destDir).use { output -> input.copyTo(output) }
+            }
+        } else {
+            destDir.mkdirs()
+            for (child in list) {
+                copyAssetFolder("$assetPath/$child", File(destDir, child))
+            }
+        }
+    }
+}
