@@ -149,6 +149,21 @@ fun GamesTab(
                     )
                 }
             }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusPill(label = "PORT KHUSUS", color = GothamGold)
+                Text(
+                    text = "Terkunci ke LEGO Batman PSP (ULUS-10380 / ULES-01151)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GothamTextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
         if (uiState.importProgress != null) {

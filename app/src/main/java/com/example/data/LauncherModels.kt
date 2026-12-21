@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 
 private val Context.dataStore by preferencesDataStore("lego_batman_psp_prefs")
@@ -201,7 +202,11 @@ class LauncherRepository(private val context: Context) {
         }
         return allDirs.flatMap { (dir, isSlow) ->
             dir.listFiles()
-                ?.filter { it.isFile && it.extension.lowercase() in supported }
+                ?.filter { file ->
+                    file.isFile &&
+                        file.extension.lowercase() in supported &&
+                        LegoBatmanValidator.isLegoBatmanFile(file, file.name)
+                }
                 ?.map { file ->
                     val rawBase = file.nameWithoutExtension
                         .replace('_', ' ')
@@ -229,6 +234,10 @@ class LauncherRepository(private val context: Context) {
         if (!game.isSlowStorage) return ImportResult.Success(game.name, game.sizeBytes)
         val src = File(game.path)
         if (!src.exists()) return ImportResult.Error("File game tidak ditemukan.")
+        val check = LegoBatmanValidator.validateFile(src, game.name)
+        if (check is LegoBatmanCheck.Rejected) {
+            return ImportResult.Error(check.reason)
+        }
         return try {
             val destDir = getGamesDir()
             val uniqueName = resolveUniqueFileName(destDir, src.name)
@@ -341,9 +350,31 @@ class LauncherRepository(private val context: Context) {
         val rawName = sanitizeFileName(getFileName(uri))
         val ext = rawName.substringAfterLast('.', "").lowercase()
         if (ext !in setOf("iso", "cso", "pbp", "chd")) {
-            return ImportResult.Error("Format .$ext tidak didukung. Pilih file .iso, .cso, .pbp, atau .chd.")
+            return ImportResult.Error("Diblokir: Format .$ext tidak didukung. Pilih file LEGO Batman (.iso / .cso).")
         }
-        return copyUriToDir(uri, getGamesDir(), rawName, onProgress)
+        // Fast zero-copy pre-flight header check when SAF provider supports seeking
+        val preCheck = tryPreFlightCheck(uri, rawName)
+        if (preCheck is LegoBatmanCheck.Rejected && (preCheck.detectedId != null || preCheck.detectedTitle != null)) {
+            return ImportResult.Error(preCheck.reason)
+        }
+        // Copy to .part, then strictly verify disc header before exposing to library
+        return copyUriToDir(uri, getGamesDir(), rawName, onProgress, validateLegoBatman = true)
+    }
+
+    private fun tryPreFlightCheck(uri: Uri, rawName: String): LegoBatmanCheck {
+        return try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                if (afd.startOffset == 0L && afd.length > 64L) {
+                    FileInputStream(afd.fileDescriptor).use { fis ->
+                        LegoBatmanValidator.validateChannel(fis.channel, afd.length, rawName)
+                    }
+                } else {
+                    LegoBatmanCheck.Unknown
+                }
+            } ?: LegoBatmanCheck.Unknown
+        } catch (_: Exception) {
+            LegoBatmanCheck.Unknown
+        }
     }
 
     fun importDriverFromUri(uri: Uri, onProgress: (Int) -> Unit = {}): ImportResult {
@@ -352,18 +383,21 @@ class LauncherRepository(private val context: Context) {
         if (ext !in setOf("zip", "adpkg")) {
             return ImportResult.Error("Format driver .$ext tidak didukung. Pilih file .zip atau .adpkg.")
         }
-        return copyUriToDir(uri, getDriversDir(), rawName, onProgress)
+        return copyUriToDir(uri, getDriversDir(), rawName, onProgress, validateLegoBatman = false)
     }
 
     private fun copyUriToDir(
         uri: Uri,
         destDir: File,
         fileName: String,
-        onProgress: (Int) -> Unit
+        onProgress: (Int) -> Unit,
+        validateLegoBatman: Boolean
     ): ImportResult {
+        var tempFile: File? = null
         return try {
             val uniqueName = resolveUniqueFileName(destDir, fileName)
-            val tempFile = File(destDir, "$uniqueName.part")
+            val part = File(destDir, "$uniqueName.part")
+            tempFile = part
             val finalFile = File(destDir, uniqueName)
             val total = try {
                 context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
@@ -374,7 +408,7 @@ class LauncherRepository(private val context: Context) {
                 ?: return ImportResult.Error("Tidak dapat membuka file yang dipilih.")
             var copied = 0L
             input.use { ins ->
-                BufferedOutputStream(FileOutputStream(tempFile), 1024 * 1024).use { outs ->
+                BufferedOutputStream(FileOutputStream(part), 1024 * 1024).use { outs ->
                     val buf = ByteArray(1024 * 1024)
                     var lastReport = -1
                     while (true) {
@@ -393,13 +427,24 @@ class LauncherRepository(private val context: Context) {
                     outs.flush()
                 }
             }
-            if (!tempFile.renameTo(finalFile)) {
-                tempFile.copyTo(finalFile, overwrite = true)
-                tempFile.delete()
+            if (validateLegoBatman) {
+                val check = LegoBatmanValidator.validateFile(part, fileName)
+                if (check !is LegoBatmanCheck.Valid) {
+                    part.delete()
+                    val reason = (check as? LegoBatmanCheck.Rejected)?.reason
+                        ?: "Diblokir: Port ini khusus LEGO Batman: The Videogame (ULUS-10380 / ULES-01151)."
+                    return ImportResult.Error(reason)
+                }
             }
+            if (!part.renameTo(finalFile)) {
+                part.copyTo(finalFile, overwrite = true)
+                part.delete()
+            }
+            tempFile = null
             onProgress(100)
             ImportResult.Success(finalFile.name, finalFile.length())
         } catch (e: Exception) {
+            tempFile?.delete()
             ImportResult.Error("Gagal menyalin file: ${e.localizedMessage ?: "error tidak diketahui"}")
         }
     }

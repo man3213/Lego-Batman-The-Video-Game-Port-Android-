@@ -21,12 +21,16 @@
 
 namespace {
     // -------------------------------------------------------------------------
-    // Lock-free SPSC stereo PCM ring buffer (32,768 stereo frames ≈ 743 ms @ 44.1 kHz)
-    // Eliminates crackling ("gremesek"), drops, and stalls on MediaTek / Mali GPUs.
+    // Low-latency lock-free SPSC stereo PCM ring buffer (~17-69 ms @ 44.1 kHz)
+    // High-water catch-up crossfades cleanly so delay never accumulates while
+    // keeping audio completely crackle-free on MediaTek / Mali devices.
     // -------------------------------------------------------------------------
-    constexpr size_t AUDIO_RING_FRAMES = 32768; // Must be power of 2
+    constexpr size_t AUDIO_RING_FRAMES = 8192;          // Must be power of 2 (~185 ms hard cap)
     constexpr size_t AUDIO_RING_MASK = AUDIO_RING_FRAMES - 1;
-    constexpr size_t AUDIO_PREBUFFER_FRAMES = 2048; // ~46 ms cushion before starting drain
+    constexpr size_t AUDIO_PREBUFFER_FRAMES = 768;      // ~17 ms cushion before starting drain
+    constexpr size_t AUDIO_TARGET_FRAMES = 1536;        // ~35 ms target after catch-up
+    constexpr size_t AUDIO_MAX_LATENCY_FRAMES = 3072;   // ~70 ms high-water mark before smooth catch-up
+    constexpr size_t AUDIO_CROSSFADE_FRAMES = 64;       // ~1.4 ms click-free blend on catch-up
 
     int16_t g_audio_ring[AUDIO_RING_FRAMES * 2];
     std::atomic<size_t> g_ring_write{0};
@@ -97,6 +101,7 @@ namespace {
     using fn_start = int32_t (*)(AAudioStream*);
     using fn_close = int32_t (*)(AAudioStream*);
     using fn_get_i32 = int32_t (*)(AAudioStream*);
+    using fn_set_stream_i32 = int32_t (*)(AAudioStream*, int32_t);
 
     void *g_aaudio_lib = nullptr;
     AAudioStream *g_audio_stream = nullptr;
@@ -112,6 +117,8 @@ namespace {
     fn_start p_aaudio_start = nullptr;
     fn_close p_aaudio_close = nullptr;
     fn_get_i32 p_aaudio_get_rate = nullptr;
+    fn_get_i32 p_aaudio_get_burst = nullptr;
+    fn_set_stream_i32 p_aaudio_set_buf_size = nullptr;
 
     std::atomic<bool> g_paused{false};
 
@@ -150,14 +157,33 @@ namespace {
             g_audio_primed.store(true, std::memory_order_release);
         }
 
-        size_t to_read = std::min(avail, (size_t)numFrames);
         size_t r = g_ring_read.load(std::memory_order_relaxed);
+        bool did_catchup = false;
+        int16_t fade_l = g_last_l;
+        int16_t fade_r = g_last_r;
+        if (avail > AUDIO_MAX_LATENCY_FRAMES) {
+            // Smoothly skip oldest backlog inside the audio thread (SPSC-safe) so latency stays low
+            size_t skip = avail - AUDIO_TARGET_FRAMES;
+            r += skip;
+            avail -= skip;
+            did_catchup = true;
+        }
+
+        size_t to_read = std::min(avail, (size_t)numFrames);
         for (size_t i = 0; i < to_read; ++i) {
             size_t idx = ((r + i) & AUDIO_RING_MASK) * 2;
-            g_last_l = g_audio_ring[idx];
-            g_last_r = g_audio_ring[idx + 1];
-            out[i * 2] = g_last_l;
-            out[i * 2 + 1] = g_last_r;
+            int16_t sl = g_audio_ring[idx];
+            int16_t sr = g_audio_ring[idx + 1];
+            if (did_catchup && i < AUDIO_CROSSFADE_FRAMES) {
+                int32_t w_new = (int32_t)(i + 1);
+                int32_t w_old = (int32_t)AUDIO_CROSSFADE_FRAMES - w_new;
+                sl = (int16_t)((fade_l * w_old + sl * w_new) / (int32_t)AUDIO_CROSSFADE_FRAMES);
+                sr = (int16_t)((fade_r * w_old + sr * w_new) / (int32_t)AUDIO_CROSSFADE_FRAMES);
+            }
+            g_last_l = sl;
+            g_last_r = sr;
+            out[i * 2] = sl;
+            out[i * 2 + 1] = sr;
         }
         g_ring_read.store(r + to_read, std::memory_order_release);
 
@@ -201,6 +227,8 @@ namespace {
         p_aaudio_start = (fn_start)dlsym(g_aaudio_lib, "AAudioStream_requestStart");
         p_aaudio_close = (fn_close)dlsym(g_aaudio_lib, "AAudioStream_close");
         p_aaudio_get_rate = (fn_get_i32)dlsym(g_aaudio_lib, "AAudioStream_getSampleRate");
+        p_aaudio_get_burst = (fn_get_i32)dlsym(g_aaudio_lib, "AAudioStream_getFramesPerBurst");
+        p_aaudio_set_buf_size = (fn_set_stream_i32)dlsym(g_aaudio_lib, "AAudioStream_setBufferSizeInFrames");
         return p_aaudio_create && p_aaudio_set_rate && p_aaudio_set_channels &&
                p_aaudio_set_format && p_aaudio_set_data_cb && p_aaudio_open &&
                p_aaudio_delete_builder && p_aaudio_start && p_aaudio_close;
@@ -219,14 +247,19 @@ namespace {
         p_aaudio_set_rate(builder, targetRate);
         p_aaudio_set_channels(builder, 2);
         p_aaudio_set_format(builder, AAUDIO_FORMAT_PCM_I16_VAL);
-        // PERFORMANCE_MODE_NONE uses a stable mixer buffer — drastically cleaner than LOW_LATENCY on Helio G100
+        // Keep PERFORMANCE_MODE_NONE for crackle-free stability, then tighten bufferSize to ~2x burst
         if (p_aaudio_set_perf) p_aaudio_set_perf(builder, AAUDIO_PERF_NONE_VAL);
-        if (p_aaudio_set_capacity) p_aaudio_set_capacity(builder, 8192);
+        if (p_aaudio_set_capacity) p_aaudio_set_capacity(builder, 2048);
         p_aaudio_set_data_cb(builder, aaudio_data_callback, nullptr);
 
         if (p_aaudio_open(builder, &g_audio_stream) == AAUDIO_OK_VAL && g_audio_stream) {
+            int32_t burst = p_aaudio_get_burst ? p_aaudio_get_burst(g_audio_stream) : 256;
+            if (p_aaudio_set_buf_size && burst > 0) {
+                int32_t desired = std::min(1536, std::max(512, burst * 2));
+                p_aaudio_set_buf_size(g_audio_stream, desired);
+            }
             int32_t actualRate = p_aaudio_get_rate ? p_aaudio_get_rate(g_audio_stream) : targetRate;
-            LOGI("AAudio callback stream opened: req=%dHz actual=%dHz", targetRate, actualRate);
+            LOGI("AAudio low-latency callback opened: req=%dHz actual=%dHz burst=%d", targetRate, actualRate, burst);
             p_aaudio_start(g_audio_stream);
         } else {
             LOGE("AAudio openStream failed");

@@ -66,6 +66,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.example.data.DeviceProfileDetector
 import com.example.data.LauncherRepository
+import com.example.data.LegoBatmanCheck
+import com.example.data.LegoBatmanValidator
 import com.example.nativebridge.LibretroNative
 import com.example.ui.StatusPill
 import com.example.ui.VirtualPadOverlay
@@ -155,6 +157,17 @@ class EmulationActivity : ComponentActivity() {
         val deviceTier = intent.getStringExtra(EXTRA_DEVICE_TIER) ?: deviceProfile.tier.name
         val coreFile = File(applicationInfo.nativeLibraryDir, "libppsspp_libretro.so")
         val saveStateFile = repo.getSaveStateFile(gameName)
+
+        if (!previewMode && gamePath.isNotBlank() && File(gamePath).exists()) {
+            val check = LegoBatmanValidator.validateFile(File(gamePath), gameName)
+            if (check !is LegoBatmanCheck.Valid) {
+                val msg = (check as? LegoBatmanCheck.Rejected)?.reason
+                    ?: "Diblokir: Port ini khusus LEGO Batman: The Videogame (ULUS-10380 / ULES-01151)."
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                finish()
+                return
+            }
+        }
 
         val canRunNative = !previewMode &&
             LibretroNative.isBridgeAvailable &&

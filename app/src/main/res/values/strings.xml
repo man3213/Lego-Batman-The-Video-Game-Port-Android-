@@ -5,7 +5,7 @@
     <string name="tab_graphics">Grafik</string>
     <string name="tab_drivers">Driver</string>
     <string name="tab_gamepad">Gamepad</string>
-    <string name="action_add_game">Tambah File Game PSP (.iso / .cso)</string>
+    <string name="action_add_game">Pilih File LEGO Batman (.iso / .cso)</string>
     <string name="action_play">MAIN</string>
     <string name="action_cancel">Batal</string>
     <string name="action_delete">Hapus</string>
@@ -15,8 +15,8 @@
     <string name="action_load_state">Muat State</string>
     <string name="action_reset_game">Reset Game</string>
     <string name="action_import_driver">Import Custom Driver (.zip / .adpkg)</string>
-    <string name="empty_games_title">Belum ada file game</string>
-    <string name="empty_games_desc">Pilih file game PSP (.iso, .cso, .pbp, atau .chd) dari penyimpanan HP Anda untuk mulai bermain.</string>
+    <string name="empty_games_title">LEGO Batman Belum Dimuat</string>
+    <string name="empty_games_desc">Port khusus ini hanya menerima file LEGO Batman: The Videogame PSP (ULUS-10380 / ULES-01151). Game lain otomatis diblokir.</string>
     <string name="engine_missing_title">Core PPSSPP Belum Terpasang di Build Ini</string>
     <string name="engine_missing_desc">Push proyek ini ke GitHub agar GitHub Actions otomatis mengunduh libppsspp_libretro.so (arm64-v8a), aset PPSSPP.zip, dan merakit libretrobridge.so menjadi APK siap main.</string>
     <string name="cd_app_logo">Logo LEGO Batman PSP</string>
