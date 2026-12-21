@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "LegoBatmanPSP"
+rootProject.name = "Lego Batman The Video Game"
 
 include(":app")

@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">LEGO Batman PSP</string>
+    <string name="app_name">Lego Batman The Video Game</string>
     <string name="app_subtitle">ARM64 PSP Launcher</string>
     <string name="tab_games">Game</string>
     <string name="tab_graphics">Grafik</string>
@@ -19,7 +19,7 @@
     <string name="empty_games_desc">Port khusus ini hanya menerima file LEGO Batman: The Videogame PSP (ULUS-10380 / ULES-01151). Game lain otomatis diblokir.</string>
     <string name="engine_missing_title">Core PPSSPP Belum Terpasang di Build Ini</string>
     <string name="engine_missing_desc">Push proyek ini ke GitHub agar GitHub Actions otomatis mengunduh libppsspp_libretro.so (arm64-v8a), aset PPSSPP.zip, dan merakit libretrobridge.so menjadi APK siap main.</string>
-    <string name="cd_app_logo">Logo LEGO Batman PSP</string>
+    <string name="cd_app_logo">Logo Lego Batman The Video Game</string>
     <string name="cd_game_cover">Cover game PSP</string>
     <string name="cd_background">Latar malam kota gothic</string>
     <string name="cd_menu">Menu emulasi</string>
