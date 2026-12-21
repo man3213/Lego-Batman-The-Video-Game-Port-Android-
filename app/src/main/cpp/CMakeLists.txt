@@ -8,6 +8,20 @@ add_library(retrobridge SHARED
     libretro_bridge.cpp
 )
 
+target_compile_options(retrobridge PRIVATE
+    -O2
+    -fno-exceptions
+    -fno-rtti
+    -ffunction-sections
+    -fdata-sections
+    -fvisibility=hidden
+)
+
+target_link_options(retrobridge PRIVATE
+    -Wl,--gc-sections
+    -Wl,-z,max-page-size=16384
+)
+
 target_link_libraries(retrobridge
     android
     log

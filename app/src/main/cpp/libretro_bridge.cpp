@@ -16,7 +16,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "RetroBridge", __VA_ARGS__)
 
 namespace {
-    // Dynamic AAudio bindings so minSdk 24 builds cleanly while API 26+ gets low-latency audio.
+    // Dynamic AAudio bindings: compiles cleanly on minSdk 24, enables low-latency audio on Android 8+.
     struct AAudioStream;
     struct AAudioStreamBuilder;
     constexpr int32_t AAUDIO_OK_VAL = 0;
@@ -76,15 +76,19 @@ namespace {
     std::atomic<bool> g_game_loaded{false};
     std::atomic<bool> g_vars_updated{false};
     std::atomic<bool> g_paused{false};
-    std::atomic<int> g_aspect_mode{0}; // 0=16:9, 1=4:3, 2=Full
+    std::atomic<int> g_aspect_mode{0};
     std::atomic<bool> g_linear_filter{true};
+    std::atomic<int> g_fbo_max_w{1440};
+    std::atomic<int> g_fbo_max_h{816};
 
     int g_screen_w = 1280, g_screen_h = 720;
-    const int FBO_MAX_W = 1920;
-    const int FBO_MAX_H = 1088;
+    int g_active_fbo_w = 960, g_active_fbo_h = 544;
+    bool g_is_gles3 = true;
+
     GLuint g_fbo = 0, g_fbo_tex = 0, g_fbo_rbo = 0;
     GLuint g_sw_tex = 0;
-    GLuint g_program = 0, g_vao = 0, g_vbo = 0;
+    GLuint g_program = 0, g_vbo = 0;
+    GLint g_attr_pos = 0, g_attr_uv = 1, g_uni_tex = -1;
 
     void reset_core_symbols() {
         p_retro_init = nullptr;
@@ -113,7 +117,7 @@ namespace {
     }
 
     bool load_aaudio() {
-        if (g_aaudio_lib) return true;
+        if (g_aaudio_lib) return p_aaudio_create != nullptr;
         g_aaudio_lib = dlopen("libaaudio.so", RTLD_LAZY);
         if (!g_aaudio_lib) return false;
         p_aaudio_create = (fn_create_builder)dlsym(g_aaudio_lib, "AAudio_createStreamBuilder");
@@ -134,7 +138,7 @@ namespace {
     void init_audio(double sampleRate) {
         close_audio();
         if (!load_aaudio()) {
-            LOGI("AAudio unavailable on this API level; continuing muted");
+            LOGI("AAudio unavailable on this API level; continuing silently");
             return;
         }
         AAudioStreamBuilder *builder = nullptr;
@@ -174,50 +178,36 @@ namespace {
         if (g_fbo_tex) { glDeleteTextures(1, &g_fbo_tex); g_fbo_tex = 0; }
         if (g_sw_tex) { glDeleteTextures(1, &g_sw_tex); g_sw_tex = 0; }
         if (g_vbo) { glDeleteBuffers(1, &g_vbo); g_vbo = 0; }
-        if (g_vao) { glDeleteVertexArrays(1, &g_vao); g_vao = 0; }
         if (g_program) { glDeleteProgram(g_program); g_program = 0; }
     }
 
-    void setup_gl_resources() {
-        destroy_gl_resources();
+    GLuint compile_shader(GLenum type, const char *src) {
+        GLuint s = glCreateShader(type);
+        if (!s) return 0;
+        glShaderSource(s, 1, &src, nullptr);
+        glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[512] = {};
+            glGetShaderInfoLog(s, sizeof(log) - 1, nullptr, log);
+            LOGE("Shader compile error: %s", log);
+            glDeleteShader(s);
+            return 0;
+        }
+        return s;
+    }
 
-        const char *vsSrc =
-            "#version 300 es\n"
-            "layout(location=0) in vec2 aPos;\n"
-            "layout(location=1) in vec2 aUv;\n"
-            "out vec2 vUv;\n"
-            "void main() { gl_Position = vec4(aPos, 0.0, 1.0); vUv = aUv; }\n";
-        const char *fsSrc =
-            "#version 300 es\n"
-            "precision mediump float;\n"
-            "in vec2 vUv;\n"
-            "out vec4 FragColor;\n"
-            "uniform sampler2D uTex;\n"
-            "void main() { FragColor = texture(uTex, vUv); }\n";
-
-        auto compile = [](GLenum type, const char *src) {
-            GLuint s = glCreateShader(type);
-            glShaderSource(s, 1, &src, nullptr);
-            glCompileShader(s);
-            return s;
-        };
-        GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
-        GLuint fs = compile(GL_FRAGMENT_SHADER, fsSrc);
-        g_program = glCreateProgram();
-        glAttachShader(g_program, vs);
-        glAttachShader(g_program, fs);
-        glLinkProgram(g_program);
-        glDeleteShader(vs);
-        glDeleteShader(fs);
-
-        glGenVertexArrays(1, &g_vao);
-        glGenBuffers(1, &g_vbo);
+    bool build_fbo(int w, int h, bool tryDepth24Stencil8) {
+        if (g_fbo) { glDeleteFramebuffers(1, &g_fbo); g_fbo = 0; }
+        if (g_fbo_rbo) { glDeleteRenderbuffers(1, &g_fbo_rbo); g_fbo_rbo = 0; }
+        if (g_fbo_tex) { glDeleteTextures(1, &g_fbo_tex); g_fbo_tex = 0; }
 
         GLint filter = g_linear_filter.load() ? GL_LINEAR : GL_NEAREST;
 
         glGenTextures(1, &g_fbo_tex);
         glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FBO_MAX_W, FBO_MAX_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -225,18 +215,98 @@ namespace {
 
         glGenRenderbuffers(1, &g_fbo_rbo);
         glBindRenderbuffer(GL_RENDERBUFFER, g_fbo_rbo);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, FBO_MAX_W, FBO_MAX_H);
+        GLenum rboFmt = tryDepth24Stencil8 ? GL_DEPTH24_STENCIL8 : GL_DEPTH_COMPONENT16;
+        glRenderbufferStorage(GL_RENDERBUFFER, rboFmt, w, h);
 
         glGenFramebuffers(1, &g_fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fbo_tex, 0);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_fbo_rbo);
+        if (tryDepth24Stencil8) {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_fbo_rbo);
+        } else {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_fbo_rbo);
+        }
+
+        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (status == GL_FRAMEBUFFER_COMPLETE) {
+            g_active_fbo_w = w;
+            g_active_fbo_h = h;
+            LOGI("FBO ready: %dx%d (depth24s8=%d)", w, h, tryDepth24Stencil8 ? 1 : 0);
+            return true;
+        }
+        LOGE("FBO incomplete (0x%x) for %dx%d (depth24s8=%d)", status, w, h, tryDepth24Stencil8 ? 1 : 0);
+        return false;
+    }
+
+    bool setup_gl_resources() {
+        destroy_gl_resources();
+
+        const char *verStr = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        g_is_gles3 = (verStr && std::string(verStr).find("ES 3") != std::string::npos);
+        LOGI("GL version: %s (GLES3=%d)", verStr ? verStr : "unknown", g_is_gles3 ? 1 : 0);
+
+        // GLES 2.0-compatible GLSL works cleanly on both GLES 2.0 and GLES 3.0+ GPUs!
+        const char *vsSrc =
+            "attribute vec2 aPos;\n"
+            "attribute vec2 aUv;\n"
+            "varying vec2 vUv;\n"
+            "void main() { gl_Position = vec4(aPos, 0.0, 1.0); vUv = aUv; }\n";
+        const char *fsSrc =
+            "precision mediump float;\n"
+            "varying vec2 vUv;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() { gl_FragColor = texture2D(uTex, vUv); }\n";
+
+        GLuint vs = compile_shader(GL_VERTEX_SHADER, vsSrc);
+        GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fsSrc);
+        if (!vs || !fs) {
+            if (vs) glDeleteShader(vs);
+            if (fs) glDeleteShader(fs);
+            g_last_error = "Shader OpenGL gagal dikompilasi di GPU ini.";
+            return false;
+        }
+
+        g_program = glCreateProgram();
+        glAttachShader(g_program, vs);
+        glAttachShader(g_program, fs);
+        glBindAttribLocation(g_program, 0, "aPos");
+        glBindAttribLocation(g_program, 1, "aUv");
+        glLinkProgram(g_program);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+
+        GLint linked = 0;
+        glGetProgramiv(g_program, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            g_last_error = "Program shader OpenGL gagal di-link.";
+            destroy_gl_resources();
+            return false;
+        }
+        g_attr_pos = 0;
+        g_attr_uv = 1;
+        g_uni_tex = glGetUniformLocation(g_program, "uTex");
+
+        glGenBuffers(1, &g_vbo);
+
+        // Try requested FBO size first, then fall back cleanly for older/low-RAM GPUs
+        int reqW = g_fbo_max_w.load();
+        int reqH = g_fbo_max_h.load();
+        bool fboOk = build_fbo(reqW, reqH, g_is_gles3)
+                  || build_fbo(reqW, reqH, false)
+                  || build_fbo(960, 544, false)
+                  || build_fbo(480, 272, false);
+        if (!fboOk) {
+            g_last_error = "GPU tidak mendukung framebuffer yang dibutuhkan.";
+            destroy_gl_resources();
+            return false;
+        }
 
         glGenTextures(1, &g_sw_tex);
         glBindTexture(GL_TEXTURE_2D, g_sw_tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        return true;
     }
 
     bool env_cb(unsigned cmd, void *data) {
@@ -279,6 +349,7 @@ namespace {
                 auto *cb = (struct retro_hw_render_callback*)data;
                 if (!cb) return false;
                 if (cb->context_type == RETRO_HW_CONTEXT_VULKAN) return false;
+                if (!g_is_gles3 && cb->context_type == RETRO_HW_CONTEXT_OPENGLES3) return false;
                 cb->get_current_framebuffer = get_current_fb;
                 cb->get_proc_address = get_proc_addr;
                 g_hw_render = *cb;
@@ -286,7 +357,7 @@ namespace {
             }
             case RETRO_ENVIRONMENT_SET_MESSAGE: {
                 auto *msg = (const struct retro_message*)data;
-                if (msg && msg->msg) LOGI("Core message: %s", msg->msg);
+                if (msg && msg->msg) LOGI("Core: %s", msg->msg);
                 return true;
             }
             case RETRO_ENVIRONMENT_SHUTDOWN:
@@ -306,7 +377,7 @@ namespace {
     }
 
     void draw_textured_quad(GLuint tex, float uMax, float vMax, bool flipY) {
-        if (g_screen_w <= 0 || g_screen_h <= 0 || !g_program) return;
+        if (g_screen_w <= 0 || g_screen_h <= 0 || !g_program || !g_vbo) return;
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, g_screen_w, g_screen_h);
@@ -339,33 +410,39 @@ namespace {
         glBindTexture(GL_TEXTURE_2D, tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        if (g_uni_tex >= 0) glUniform1i(g_uni_tex, 0);
 
-        glBindVertexArray(g_vao);
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
         glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+        glEnableVertexAttribArray(g_attr_pos);
+        glVertexAttribPointer(g_attr_pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+        glEnableVertexAttribArray(g_attr_uv);
+        glVertexAttribPointer(g_attr_uv, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
 
     void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
         if (!data || width == 0 || height == 0) return;
         if (data == RETRO_HW_FRAME_BUFFER_VALID) {
-            float uMax = (float)width / (float)FBO_MAX_W;
-            float vMax = (float)height / (float)FBO_MAX_H;
+            float uMax = (float)width / (float)g_active_fbo_w;
+            float vMax = (float)height / (float)g_active_fbo_h;
+            if (uMax > 1.0f) uMax = 1.0f;
+            if (vMax > 1.0f) vMax = 1.0f;
             draw_textured_quad(g_fbo_tex, uMax, vMax, !g_hw_render.bottom_left_origin);
         } else {
             glBindTexture(GL_TEXTURE_2D, g_sw_tex);
             size_t bpp = (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) ? 4 : 2;
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(pitch / bpp));
+            if (g_is_gles3 && pitch > 0) {
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(pitch / bpp));
+            }
             if (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
             } else {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, data);
             }
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            if (g_is_gles3) {
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            }
             draw_textured_quad(g_sw_tex, 1.0f, 1.0f, true);
         }
     }
@@ -378,7 +455,8 @@ namespace {
 
     size_t audio_batch_cb(const int16_t *data, size_t frames) {
         if (!g_audio_stream || !p_aaudio_write || !data || frames == 0 || g_paused.load()) return frames;
-        p_aaudio_write(g_audio_stream, data, (int32_t)frames, 1000000);
+        // Non-blocking write prevents weak CPUs from stalling the video render loop on audio backpressure
+        p_aaudio_write(g_audio_stream, data, (int32_t)frames, 0);
         return frames;
     }
 
@@ -428,7 +506,9 @@ namespace {
 
 extern "C" {
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_configure(
+#define RETRO_JNI(ret, name) JNIEXPORT ret JNICALL Java_com_example_nativebridge_LibretroNative_##name
+
+RETRO_JNI(void, configure)(
         JNIEnv *env, jobject, jstring corePath, jstring gamePath, jstring sysDir, jstring saveDir,
         jint aspectMode, jboolean linearFilter) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -441,14 +521,19 @@ JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_configure(
     g_last_error.clear();
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_updateDisplayOptions(
-        JNIEnv*, jobject, jint aspectMode, jboolean linearFilter) {
+RETRO_JNI(void, setMaxFboSize)(JNIEnv*, jobject, jint width, jint height) {
+    int safeW = (width < 480) ? 480 : (width > 1920 ? 1920 : width);
+    int safeH = (height < 272) ? 272 : (height > 1088 ? 1088 : height);
+    g_fbo_max_w = safeW;
+    g_fbo_max_h = safeH;
+}
+
+RETRO_JNI(void, updateDisplayOptions)(JNIEnv*, jobject, jint aspectMode, jboolean linearFilter) {
     g_aspect_mode = aspectMode;
     g_linear_filter = linearFilter;
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_setCoreVar(
-        JNIEnv *env, jobject, jstring key, jstring value) {
+RETRO_JNI(void, setCoreVar)(JNIEnv *env, jobject, jstring key, jstring value) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::string k = jstring_to_std(env, key);
     std::string v = jstring_to_std(env, value);
@@ -458,24 +543,27 @@ JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_setCoreVar(
     }
 }
 
-JNIEXPORT jstring JNICALL Java_com_example_nativebridge_LibretroNative_getLastError(JNIEnv *env, jobject) {
+RETRO_JNI(jstring, getLastError)(JNIEnv *env, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     return env->NewStringUTF(g_last_error.c_str());
 }
 
-JNIEXPORT jboolean JNICALL Java_com_example_nativebridge_LibretroNative_onSurfaceCreated(JNIEnv*, jobject) {
+RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_core_path.empty() || g_game_path.empty()) {
         g_last_error = "Path core atau game kosong.";
         return JNI_FALSE;
     }
 
-    setup_gl_resources();
+    if (!setup_gl_resources()) {
+        return JNI_FALSE;
+    }
 
     g_core_handle = dlopen(g_core_path.c_str(), RTLD_LAZY);
     if (!g_core_handle) {
         g_last_error = std::string("dlopen gagal: ") + (dlerror() ? dlerror() : "unknown");
         LOGE("%s", g_last_error.c_str());
+        destroy_gl_resources();
         return JNI_FALSE;
     }
 
@@ -518,7 +606,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_nativebridge_LibretroNative_onSurfac
     struct retro_game_info info = {};
     info.path = g_game_path.c_str();
     if (!p_retro_load_game(&info)) {
-        g_last_error = "retro_load_game gagal: " + g_game_path;
+        g_last_error = "Gagal membuka ISO/CSO: " + g_game_path;
         LOGE("%s", g_last_error.c_str());
         shutdown_locked();
         return JNI_FALSE;
@@ -539,29 +627,29 @@ JNIEXPORT jboolean JNICALL Java_com_example_nativebridge_LibretroNative_onSurfac
     return JNI_TRUE;
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_onSurfaceChanged(JNIEnv*, jobject, jint w, jint h) {
+RETRO_JNI(void, onSurfaceChanged)(JNIEnv*, jobject, jint w, jint h) {
     g_screen_w = w;
     g_screen_h = h;
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_onDrawFrame(JNIEnv*, jobject) {
+RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
     if (!g_game_loaded.load() || !p_retro_run || g_paused.load()) return;
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
     p_retro_run();
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_setPaused(JNIEnv*, jobject, jboolean paused) {
+RETRO_JNI(void, setPaused)(JNIEnv*, jobject, jboolean paused) {
     g_paused = paused;
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_resetGame(JNIEnv*, jobject) {
+RETRO_JNI(void, resetGame)(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_game_loaded.load() && p_retro_reset) {
         p_retro_reset();
     }
 }
 
-JNIEXPORT jboolean JNICALL Java_com_example_nativebridge_LibretroNative_saveState(JNIEnv *env, jobject, jstring statePath) {
+RETRO_JNI(jboolean, saveState)(JNIEnv *env, jobject, jstring statePath) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_game_loaded.load() || !p_retro_serialize_size || !p_retro_serialize) return JNI_FALSE;
     size_t sz = p_retro_serialize_size();
@@ -575,7 +663,7 @@ JNIEXPORT jboolean JNICALL Java_com_example_nativebridge_LibretroNative_saveStat
     return out.good() ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL Java_com_example_nativebridge_LibretroNative_loadState(JNIEnv *env, jobject, jstring statePath) {
+RETRO_JNI(jboolean, loadState)(JNIEnv *env, jobject, jstring statePath) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_game_loaded.load() || !p_retro_unserialize) return JNI_FALSE;
     std::string path = jstring_to_std(env, statePath);
@@ -589,18 +677,18 @@ JNIEXPORT jboolean JNICALL Java_com_example_nativebridge_LibretroNative_loadStat
     return p_retro_unserialize(buf.data(), (size_t)sz) ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_setButton(JNIEnv*, jobject, jint id, jboolean pressed) {
+RETRO_JNI(void, setButton)(JNIEnv*, jobject, jint id, jboolean pressed) {
     if (id < 0 || id >= 32) return;
     uint32_t cur = g_buttons.load();
     while (!g_buttons.compare_exchange_weak(cur, pressed ? (cur | (1u << id)) : (cur & ~(1u << id)))) {}
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_setAnalog(JNIEnv*, jobject, jint x, jint y) {
+RETRO_JNI(void, setAnalog)(JNIEnv*, jobject, jint x, jint y) {
     g_analog_x = (int16_t)x;
     g_analog_y = (int16_t)y;
 }
 
-JNIEXPORT void JNICALL Java_com_example_nativebridge_LibretroNative_shutdown(JNIEnv*, jobject) {
+RETRO_JNI(void, shutdown)(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     shutdown_locked();
 }

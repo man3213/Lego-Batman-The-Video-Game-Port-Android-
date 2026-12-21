@@ -381,9 +381,11 @@ private fun LauncherScreen(
                             )
                             1 -> GraphicsTab(
                                 settings = settings,
+                                deviceProfile = uiState.deviceProfile,
                                 savesUsageKb = uiState.savesUsageKb,
                                 onSave = viewModel::saveSettings,
                                 onApplyPreset = viewModel::applyGraphicsPreset,
+                                onAutoOptimize = viewModel::autoOptimizeForDevice,
                                 onClearSaveStates = viewModel::clearAllSaveStates
                             )
                             2 -> DriversTab(

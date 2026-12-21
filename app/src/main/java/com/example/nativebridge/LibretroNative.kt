@@ -46,6 +46,7 @@ object LibretroNative {
         linearFilter: Boolean
     )
 
+    external fun setMaxFboSize(width: Int, height: Int)
     external fun updateDisplayOptions(aspectMode: Int, linearFilter: Boolean)
     external fun setCoreVar(key: String, value: String)
     external fun getLastError(): String

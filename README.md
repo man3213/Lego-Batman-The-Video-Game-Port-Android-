@@ -1,24 +1,19 @@
-# LEGO Batman PSP Launcher (Android ARM64)
+# LEGO Batman PSP Launcher (Universal Android: ARM64 + ARMv7)
 
-Launcher game PSP berbasis **Jetpack Compose + Material 3 + Libretro (`PPSSPP`)** yang dioptimalkan untuk **Advan X1 (MediaTek Helio G100 / Mali-G57)**.
+Launcher game PSP ringan berbasis **Jetpack Compose + Material 3 + Libretro (`PPSSPP`)** yang otomatis menyesuaikan performa untuk **semua kelas perangkat**:
+- **Di bawah Advan X1 (LOW — Entry-level / 32-bit / RAM ≤ 4 GB):** 1x PSP, Auto Frameskip, Skip Effects, FBO hemat RAM (`960×544`), fallback OpenGL ES 2.0.
+- **Setara Advan X1 (MID — Helio G100 / Mali-G57):** 2x HD (`960×544`), Buffered Rendering, Hardware Transform, Vertex Cache, Fast Memory.
+- **Di atas Advan X1 (HIGH — Flagship Snapdragon / Dimensity):** 3x FHD (`1440×816`), tekstur halus, framebuffer penuh (`1920×1088`), dukungan 16 KB page-size (Android 15/16).
 
-## Fitur Lengkap
-- **Manajer Game PSP** — Impor file `.iso`, `.cso`, `.pbp`, atau `.chd` menggunakan Android Storage Access Framework (tanpa izin penyimpanan luas), lengkap dengan indikator progres, pencarian, badge format/ukuran, waktu main terakhir, dan konfirmasi hapus.
-- **Pengaturan Grafik Helio G100 / Mali-G57** — Preset cepat (Hemat Baterai 1x, Rekomendasi Seimbang 2x HD, Tajam 3x FHD), rasio layar (`16:9 PSP`, `4:3`, `Full`), frameskip (`Off`, `1`, `2`, `Auto`), mode rendering, filter tekstur bilinear/nearest, Hardware Transform, Vertex Cache, Fast Memory, dan opsi FPS overlay.
-- **Custom Driver Manager** — Deteksi otomatis info perangkat, ABI (`arm64-v8a`), dan versi OpenGL ES; impor/kelola driver `.zip`/`.adpkg` beserta peringatan kompatibilitas Mali-G57.
-- **Bluetooth Gamepad & Virtual Controls** — Deteksi real-time controller Bluetooth/USB HID (`InputManager`), **Live Gamepad Tester** interaktif, kontrol sentuh PSP multi-touch dengan analog stick dinamis, pengaturan ukuran/opasitas tombol, dan umpan balik getaran (haptic).
-- **Layar Emulasi Fullscreen (`EmulationActivity`)** — Mode immersive landscape, `Save State` / `Load State`, `Reset Game`, Pause/Resume, FPS counter, toggle tombol sentuh, dan layar diagnostik aman jika core native belum dirakit.
+## Fitur Utama
+- **Deteksi Otomatis Perangkat** — Membaca RAM, CPU core, ABI (32/64-bit), SoC, dan versi OpenGL ES + tombol **Auto-Optimalkan Sesuai HP Ini**.
+- **Manajer Game PSP** — Impor `.iso`, `.cso`, `.pbp`, `.chd` aman lewat SAF (tanpa izin penyimpanan luas), progres salin, pencarian, dan badge save state.
+- **Custom Driver Manager** — Info hardware & peringatan kompatibilitas GPU Mali-G57 vs Snapdragon Turnip.
+- **Bluetooth Gamepad & Kontrol Sentuh Multi-touch** — Deteksi real-time, Live Gamepad Tester, slider transparansi & ukuran tombol, dan haptic feedback.
+- **Build Ringan** — Dependency berat yang tidak terpakai (Firebase, Room, Retrofit, Moshi) dinonaktifkan, aset gambar dikompresi ~10× lebih kecil, dan APK dipecah per arsitektur (per-ABI splits).
 
-## Cara Build APK Otomatis via GitHub Actions (Tanpa PC)
-1. Push repository ini ke GitHub (`main` atau `master`).
-2. Buka tab **Actions** → workflow **Build LEGO Batman PSP Launcher APK (ARM64)** berjalan otomatis (atau klik **Run workflow**).
-3. Workflow akan mengunduh:
-   - `libppsspp_libretro.so` (`arm64-v8a`) ke `app/src/main/jniLibs/arm64-v8a/`
-   - `PPSSPP.zip` system assets ke `app/src/main/assets/system/PPSSPP/`
-4. Gradle membangun `libretrobridge.so` (C++ OpenGL ES 3 + dynamic AAudio) dengan `ENABLE_NATIVE_BUILD=true` dan menghasilkan APK ARM64.
-5. Unduh artifact **LegoBatman-PSP-Launcher-arm64** (`app-debug.apk`) dan pasang di HP Android Anda.
-
-## Menjalankan Game
-1. Buka aplikasi → tab **Game** → tekan **Tambah File Game PSP (.iso / .cso)**.
-2. Pilih file game PSP yang Anda miliki secara legal dari penyimpanan HP.
-3. Tekan **MAIN**.
+## Hasil Build GitHub Actions (Pilih Sesuai HP)
+Workflow **Build LEGO Batman PSP Launcher APK** berjalan otomatis saat push ke `main`/`master` dan menghasilkan 3 artifact:
+1. **`LegoBatman-PSP-arm64-v8a`** — Paling ringan untuk Advan X1 dan HP modern 64-bit.
+2. **`LegoBatman-PSP-armeabi-v7a`** — Paling ringan untuk HP lama / 32-bit.
+3. **`LegoBatman-PSP-Universal`** — Fallback untuk semua perangkat jika ragu memilih ABI.

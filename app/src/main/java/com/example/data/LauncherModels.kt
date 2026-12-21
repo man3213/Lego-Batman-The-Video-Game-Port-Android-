@@ -236,6 +236,8 @@ class LauncherRepository(private val context: Context) {
         getStatesDir().listFiles()?.forEach { if (it.isFile) it.delete() }
     }
 
+    fun detectDeviceProfile(): DeviceHardwareProfile = DeviceProfileDetector.detect(context)
+
     fun inspectEngineStatus(): EngineStatus {
         val coreFile = File(context.applicationInfo.nativeLibraryDir, "libppsspp_libretro.so")
         val atlasFile = File(getSystemDir(), "PPSSPP/ppge_atlas.zim")

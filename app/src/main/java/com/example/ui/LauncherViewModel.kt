@@ -4,6 +4,9 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.DeviceHardwareProfile
+import com.example.data.DeviceProfileDetector
+import com.example.data.DeviceTier
 import com.example.data.DriverEntry
 import com.example.data.EngineStatus
 import com.example.data.GamepadDeviceInfo
@@ -38,7 +41,19 @@ data class LauncherUiState(
     val importLabel: String = "",
     val savesUsageKb: Long = 0L,
     val connectedPads: List<GamepadDeviceInfo> = emptyList(),
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val deviceProfile: DeviceHardwareProfile = DeviceHardwareProfile(
+        tier = DeviceTier.BALANCED,
+        totalRamGb = 6f,
+        cpuCores = 8,
+        is64Bit = true,
+        glesMajor = 3,
+        glesVersion = "3.0",
+        socHint = "unknown",
+        recommendedFboWidth = 1440,
+        recommendedFboHeight = 816,
+        summary = "Mendeteksi spesifikasi perangkat..."
+    )
 )
 
 class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
@@ -63,14 +78,25 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
             val drivers = withContext(Dispatchers.IO) { repo.listDrivers() }
             val engine = withContext(Dispatchers.IO) { repo.inspectEngineStatus() }
             val savesKb = withContext(Dispatchers.IO) { repo.getSavesUsageBytes() / 1024L }
+            val profile = withContext(Dispatchers.IO) { repo.detectDeviceProfile() }
             _uiState.update {
                 it.copy(
                     games = games,
                     drivers = drivers,
                     engineStatus = engine,
-                    savesUsageKb = savesKb
+                    savesUsageKb = savesKb,
+                    deviceProfile = profile
                 )
             }
+        }
+    }
+
+    fun autoOptimizeForDevice() {
+        val profile = _uiState.value.deviceProfile
+        val optimized = profile.recommendedSettings(settings.value)
+        saveSettings(optimized)
+        _uiState.update {
+            it.copy(statusMessage = "Auto-optimasi ${profile.tier.badge} diterapkan")
         }
     }
 

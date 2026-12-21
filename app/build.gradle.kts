@@ -22,12 +22,16 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     if (System.getenv("ENABLE_NATIVE_BUILD") == "true") {
-      ndk {
-        abiFilters += listOf("arm64-v8a")
-      }
       externalNativeBuild {
         cmake {
-          cppFlags += "-std=c++17 -O2"
+          cppFlags += listOf("-std=c++17", "-O2", "-fvisibility=hidden")
+        }
+      }
+      if (System.getenv("ENABLE_ABI_SPLITS") != "true") {
+        val targetAbis = (System.getenv("TARGET_ABIS") ?: "arm64-v8a,armeabi-v7a")
+          .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        ndk {
+          abiFilters += targetAbis
         }
       }
     }
@@ -78,13 +82,36 @@ android {
     jniLibs {
       useLegacyPackaging = true
     }
+    resources {
+      excludes += setOf(
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/*.kotlin_module",
+        "DebugProbesKt.bin"
+      )
+    }
   }
   if (System.getenv("ENABLE_NATIVE_BUILD") == "true") {
-    ndkVersion = "26.3.11579264"
+    val envNdk = System.getenv("ANDROID_NDK_VERSION")
+    if (!envNdk.isNullOrBlank()) {
+      ndkVersion = envNdk
+    }
     externalNativeBuild {
       cmake {
         path = file("src/main/cpp/CMakeLists.txt")
         version = "3.22.1"
+      }
+    }
+    if (System.getenv("ENABLE_ABI_SPLITS") == "true") {
+      val targetAbis = (System.getenv("TARGET_ABIS") ?: "arm64-v8a,armeabi-v7a")
+        .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+      splits {
+        abi {
+          isEnable = true
+          reset()
+          include(*targetAbis.toTypedArray())
+          isUniversalApk = true
+        }
       }
     }
   }
@@ -109,7 +136,7 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 // This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
-  implementation(platform(libs.firebase.bom))
+  // implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
   // implementation(libs.androidx.camera.camera2)
@@ -128,11 +155,11 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   // implementation(libs.androidx.navigation.compose)
-  implementation(libs.androidx.room.ktx)
-  implementation(libs.androidx.room.runtime)
+  // implementation(libs.androidx.room.ktx)
+  // implementation(libs.androidx.room.runtime)
   // implementation(libs.coil.compose)
-  implementation(libs.converter.moshi)
-  implementation(libs.firebase.ai)
+  // implementation(libs.converter.moshi)
+  // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:
   // implementation(libs.firebase.firestore)
 
@@ -142,15 +169,15 @@ dependencies {
   // implementation(libs.androidx.credentials)
   // implementation(libs.androidx.credentials.play.services)
   // implementation(libs.googleid)
-  implementation(libs.firebase.appcheck.recaptcha)
-  implementation(libs.firebase.appcheck.debug)
+  // implementation(libs.firebase.appcheck.recaptcha)
+  // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  implementation(libs.logging.interceptor)
-  implementation(libs.moshi.kotlin)
-  implementation(libs.okhttp)
+  // implementation(libs.logging.interceptor)
+  // implementation(libs.moshi.kotlin)
+  // implementation(libs.okhttp)
   // implementation(libs.play.services.location)
-  implementation(libs.retrofit)
+  // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
@@ -164,6 +191,6 @@ dependencies {
   androidTestImplementation(libs.androidx.runner)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
-  "ksp"(libs.androidx.room.compiler)
-  "ksp"(libs.moshi.kotlin.codegen)
+  // "ksp"(libs.androidx.room.compiler)
+  // "ksp"(libs.moshi.kotlin.codegen)
 }

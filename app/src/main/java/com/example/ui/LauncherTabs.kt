@@ -68,6 +68,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.DeviceHardwareProfile
+import com.example.data.DeviceTier
 import com.example.data.DriverEntry
 import com.example.data.GamepadDeviceInfo
 import com.example.data.GamepadLiveState
@@ -381,9 +383,11 @@ private fun GameRowCard(
 @Composable
 fun GraphicsTab(
     settings: GraphicsSettings,
+    deviceProfile: DeviceHardwareProfile,
     savesUsageKb: Long,
     onSave: (GraphicsSettings) -> Unit,
     onApplyPreset: (String) -> Unit,
+    onAutoOptimize: () -> Unit,
     onClearSaveStates: () -> Unit
 ) {
     val chipColors = FilterChipDefaults.filterChipColors(
@@ -398,9 +402,65 @@ fun GraphicsTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
+            GothamCard(borderColor = GothamGoldBorder) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Deteksi Otomatis Perangkat",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = GothamGold
+                    )
+                    StatusPill(
+                        label = deviceProfile.tier.badge,
+                        color = when (deviceProfile.tier) {
+                            DeviceTier.LOW -> StatusInfo
+                            DeviceTier.BALANCED -> GothamGold
+                            DeviceTier.HIGH -> StatusSuccess
+                        }
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "${deviceProfile.tier.label} • %.1f GB RAM • %d Core • %s • GLES %s".format(
+                        deviceProfile.totalRamGb,
+                        deviceProfile.cpuCores,
+                        if (deviceProfile.is64Bit) "64-bit" else "32-bit",
+                        deviceProfile.glesVersion
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GothamTextPrimary
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = deviceProfile.summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = GothamTextSecondary
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onAutoOptimize,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("auto_optimize_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = GothamGold,
+                        contentColor = GothamNavy
+                    )
+                ) {
+                    Text("Auto-Optimalkan Sesuai HP Ini", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+
+        item {
             SettingSectionCard(
-                title = "Preset Cepat (Advan X1 • Helio G100 / Mali-G57)",
-                subtitle = "Pilih profil performa instan sesuai kebutuhan baterai dan ketajaman."
+                title = "Preset Manual (Semua Kelas HP)",
+                subtitle = "Hemat (di bawah Advan X1) • Optimal (Advan X1) • Tajam (flagship di atasnya)."
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

@@ -64,6 +64,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.example.data.DeviceProfileDetector
 import com.example.data.LauncherRepository
 import com.example.nativebridge.LibretroNative
 import com.example.ui.StatusPill
@@ -141,6 +142,7 @@ class EmulationActivity : ComponentActivity() {
         val hapticEnabled = intent.getBooleanExtra(EXTRA_HAPTIC, true)
 
         val repo = LauncherRepository(applicationContext)
+        val deviceProfile = DeviceProfileDetector.detect(applicationContext)
         val coreFile = File(applicationInfo.nativeLibraryDir, "libppsspp_libretro.so")
         val saveStateFile = repo.getSaveStateFile(gameName)
 
@@ -151,24 +153,37 @@ class EmulationActivity : ComponentActivity() {
             File(gamePath).exists()
 
         if (canRunNative) {
-            engineRunning = true
-            LibretroNative.configure(
-                corePath = coreFile.absolutePath,
-                gamePath = gamePath,
-                systemDir = repo.getSystemDir().absolutePath,
-                saveDir = repo.getSavesDir().absolutePath,
-                aspectMode = aspectMode,
-                linearFilter = linearFilter
-            )
-            val isAutoFs = frameskip == "auto"
-            LibretroNative.setCoreVar("ppsspp_rendering_mode", renderingMode)
-            LibretroNative.setCoreVar("ppsspp_internal_resolution", resolution)
-            LibretroNative.setCoreVar("ppsspp_frameskip", if (isAutoFs) "1" else frameskip)
-            LibretroNative.setCoreVar("ppsspp_auto_frameskip", if (isAutoFs || frameskip != "0") "enabled" else "disabled")
-            LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
-            LibretroNative.setCoreVar("ppsspp_gpu_hardware_transform", if (hwTransform) "enabled" else "disabled")
-            LibretroNative.setCoreVar("ppsspp_vertex_cache", if (vertexCache) "enabled" else "disabled")
-            LibretroNative.setCoreVar("ppsspp_fast_memory", if (fastMemory) "enabled" else "disabled")
+            try {
+                engineRunning = true
+                LibretroNative.setMaxFboSize(
+                    deviceProfile.recommendedFboWidth,
+                    deviceProfile.recommendedFboHeight
+                )
+                LibretroNative.configure(
+                    corePath = coreFile.absolutePath,
+                    gamePath = gamePath,
+                    systemDir = repo.getSystemDir().absolutePath,
+                    saveDir = repo.getSavesDir().absolutePath,
+                    aspectMode = aspectMode,
+                    linearFilter = linearFilter
+                )
+                val isAutoFs = frameskip == "auto"
+                LibretroNative.setCoreVar("ppsspp_rendering_mode", renderingMode)
+                LibretroNative.setCoreVar("ppsspp_internal_resolution", resolution)
+                LibretroNative.setCoreVar("ppsspp_frameskip", if (isAutoFs) "1" else frameskip)
+                LibretroNative.setCoreVar("ppsspp_auto_frameskip", if (isAutoFs || frameskip != "0") "enabled" else "disabled")
+                LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
+                LibretroNative.setCoreVar("ppsspp_gpu_hardware_transform", if (hwTransform) "enabled" else "disabled")
+                LibretroNative.setCoreVar("ppsspp_vertex_cache", if (vertexCache) "enabled" else "disabled")
+                LibretroNative.setCoreVar("ppsspp_fast_memory", if (fastMemory) "enabled" else "disabled")
+            } catch (t: Throwable) {
+                engineRunning = false
+                Toast.makeText(
+                    this,
+                    "Gagal menyiapkan engine native: ${t.localizedMessage ?: "error"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
 
         setContent {
@@ -187,12 +202,12 @@ class EmulationActivity : ComponentActivity() {
                         .fillMaxSize()
                         .background(Color.Black)
                 ) {
-                    if (canRunNative) {
+                    if (canRunNative && engineRunning) {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
                                 GLSurfaceView(ctx).apply {
-                                    setEGLContextClientVersion(3)
+                                    setEGLContextClientVersion(deviceProfile.glesMajor)
                                     preserveEGLContextOnPause = true
                                     setRenderer(object : GLSurfaceView.Renderer {
                                         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
