@@ -44,7 +44,14 @@ data class GraphicsSettings(
     val hapticFeedback: Boolean = true
 ) {
     companion object {
-        const val DEFAULT_DRIVER_NAME = "System Mali-G57 (Default)"
+        const val DEFAULT_DRIVER_NAME = "System GPU (Default)"
+        private const val LEGACY_MALI_DEFAULT = "System Mali-G57 (Default)"
+
+        fun isBuiltInDriverName(name: String): Boolean {
+            return name == DEFAULT_DRIVER_NAME ||
+                name == LEGACY_MALI_DEFAULT ||
+                (name.startsWith("System ") && name.endsWith(" (Default)"))
+        }
     }
 }
 
@@ -75,6 +82,9 @@ data class EngineStatus(
     val glesVersion: String,
     val supportedAbis: String,
     val coreSizeMb: Float,
+    val gpuName: String = "GPU Sistem",
+    val gpuVendor: String = "",
+    val isAdreno: Boolean = false,
     val bridgeError: String? = null
 ) {
     val isPlayable: Boolean get() = bridgeLoaded && corePresent
@@ -276,8 +286,9 @@ class LauncherRepository(private val context: Context) {
     }
 
     fun listDrivers(): List<DriverEntry> {
+        val gpu = GpuInfoDetector.detect()
         val builtIn = DriverEntry(
-            name = GraphicsSettings.DEFAULT_DRIVER_NAME,
+            name = gpu.defaultDriverLabel,
             isBuiltIn = true
         )
         val custom = getDriversDir().listFiles()
@@ -322,15 +333,20 @@ class LauncherRepository(private val context: Context) {
         val coreFile = File(context.applicationInfo.nativeLibraryDir, "libppsspp_libretro.so")
         val atlasFile = File(getSystemDir(), "PPSSPP/ppge_atlas.zim")
         val am = context.getSystemService(ActivityManager::class.java)
-        val glesVer = am?.deviceConfigurationInfo?.glEsVersion ?: "3.0"
+        val cfgGlesVer = am?.deviceConfigurationInfo?.glEsVersion ?: "3.0"
+        val cfgMajor = if ((am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0x00020000) >= 0x00030000) 3 else 2
+        val gpu = GpuInfoDetector.detect(fallbackGlesMajor = cfgMajor, fallbackGlesVersion = cfgGlesVer)
         val abis = Build.SUPPORTED_ABIS.joinToString(", ")
         return EngineStatus(
             bridgeLoaded = LibretroNative.isBridgeAvailable,
             corePresent = coreFile.exists() && coreFile.length() > 0L,
             assetsReady = atlasFile.exists(),
-            glesVersion = glesVer,
+            glesVersion = if (gpu.detected) gpu.shortGlesVersion else cfgGlesVer,
             supportedAbis = abis,
             coreSizeMb = if (coreFile.exists()) coreFile.length() / (1024f * 1024f) else 0f,
+            gpuName = gpu.renderer,
+            gpuVendor = gpu.vendor,
+            isAdreno = gpu.isAdreno,
             bridgeError = LibretroNative.loadError
         )
     }

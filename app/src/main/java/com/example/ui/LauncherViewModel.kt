@@ -271,7 +271,12 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
     }
 
     fun selectDriver(name: String) {
-        saveSettings(settings.value.copy(activeDriverName = name))
+        val normalized = if (GraphicsSettings.isBuiltInDriverName(name)) {
+            GraphicsSettings.DEFAULT_DRIVER_NAME
+        } else {
+            name
+        }
+        saveSettings(settings.value.copy(activeDriverName = normalized))
     }
 
     fun deleteDriver(driver: DriverEntry) {

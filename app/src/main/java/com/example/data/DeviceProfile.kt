@@ -26,6 +26,9 @@ data class DeviceHardwareProfile(
     val is64Bit: Boolean,
     val glesMajor: Int,
     val glesVersion: String,
+    val gpuName: String = "GPU Sistem",
+    val gpuVendor: String = "",
+    val isAdreno: Boolean = false,
     val socHint: String,
     val recommendedFboWidth: Int,
     val recommendedFboHeight: Int,
@@ -89,8 +92,14 @@ object DeviceProfileDetector {
         val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         val is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
         val reqGles = am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0x00020000
-        val glesMajor = if (reqGles >= 0x00030000) 3 else 2
-        val glesStr = am?.deviceConfigurationInfo?.glEsVersion ?: "$glesMajor.0"
+        val cfgGlesMajor = if (reqGles >= 0x00030000) 3 else 2
+        val cfgGlesStr = am?.deviceConfigurationInfo?.glEsVersion ?: "$cfgGlesMajor.0"
+        val gpuInfo = GpuInfoDetector.detect(
+            fallbackGlesMajor = cfgGlesMajor,
+            fallbackGlesVersion = cfgGlesStr
+        )
+        val glesMajor = if (gpuInfo.detected) gpuInfo.glesMajor else cfgGlesMajor
+        val glesStr = if (gpuInfo.detected) gpuInfo.shortGlesVersion else cfgGlesStr
         val socHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Build.SOC_MODEL.ifBlank { Build.HARDWARE }
         } else {
@@ -132,9 +141,9 @@ object DeviceProfileDetector {
         }
 
         val summary = when (tier) {
-            DeviceTier.LOW -> "Mode ringan aktif: 1x PSP, Auto Frameskip, Skip Effects, Lazy Textures & FBO hemat RAM."
-            DeviceTier.BALANCED -> "Mode cepat Advan X1 / Helio G100: Auto Frameskip, Lazy Textures, Skip Slow Effects & ISO Fast Read."
-            DeviceTier.HIGH -> "Mode performa tinggi: 2x–3x HD, Cache ISO di RAM, tekstur halus & framebuffer penuh."
+            DeviceTier.LOW -> "Mode ringan (${gpuInfo.renderer}): 1x PSP, Auto Frameskip, Skip Effects, Lazy Textures & FBO hemat RAM."
+            DeviceTier.BALANCED -> "Mode cepat (${gpuInfo.renderer}): Auto Frameskip, Lazy Textures, Skip Slow Effects & ISO Fast Read."
+            DeviceTier.HIGH -> "Mode performa tinggi (${gpuInfo.renderer}): 2x–3x HD, Cache ISO di RAM, tekstur halus & framebuffer penuh."
         }
 
         return DeviceHardwareProfile(
@@ -144,6 +153,9 @@ object DeviceProfileDetector {
             is64Bit = is64Bit,
             glesMajor = glesMajor,
             glesVersion = glesStr,
+            gpuName = gpuInfo.renderer,
+            gpuVendor = gpuInfo.vendor,
+            isAdreno = gpuInfo.isAdreno,
             socHint = socHint,
             recommendedFboWidth = fboW,
             recommendedFboHeight = fboH,

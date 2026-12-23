@@ -185,8 +185,9 @@ fun EngineStatusBanner(status: EngineStatus) {
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = if (isReady) {
-                        "Bridge native & libppsspp_libretro.so (%.1f MB) aktif • GLES %s".format(
+                        "Core PPSSPP (%.1f MB) aktif • %s • GLES %s".format(
                             status.coreSizeMb,
+                            status.gpuName,
                             status.glesVersion
                         )
                     } else {
@@ -312,21 +313,33 @@ fun LiveGamepadTesterCard(liveState: GamepadLiveState) {
 }
 
 @Composable
-fun MaliWarningCard() {
+fun MaliWarningCard(
+    gpuName: String,
+    gpuVendor: String,
+    isAdreno: Boolean,
+    glesVersion: String
+) {
+    val accent = if (isAdreno) StatusInfo else StatusWarning
+    val vendorPart = if (gpuVendor.isNotBlank()) " ($gpuVendor)" else ""
+    val message = if (isAdreno) {
+        "GPU terdeteksi: $gpuName$vendorPart. Perangkat Snapdragon Adreno mendukung driver custom Turnip (.zip/.adpkg), atau tetap gunakan 'System $gpuName (Default)' untuk kestabilan OpenGL ES $glesVersion."
+    } else {
+        "GPU terdeteksi: $gpuName$vendorPart. Gunakan 'System $gpuName (Default)' agar OpenGL ES $glesVersion stabil. Driver custom .zip/.adpkg (Turnip) hanya untuk perangkat Snapdragon Adreno."
+    }
     GothamCard(
-        borderColor = StatusWarning.copy(alpha = 0.5f),
+        borderColor = accent.copy(alpha = 0.5f),
         backgroundColor = GothamSurfaceElevated.copy(alpha = 0.90f)
     ) {
         Row(verticalAlignment = Alignment.Top) {
             Icon(
-                imageVector = Icons.Rounded.Warning,
+                imageVector = if (isAdreno) Icons.Rounded.Info else Icons.Rounded.Warning,
                 contentDescription = null,
-                tint = StatusWarning,
+                tint = accent,
                 modifier = Modifier.size(20.dp)
             )
             Spacer(Modifier.width(10.dp))
             Text(
-                text = "Advan X1 menggunakan GPU Mali-G57 (MediaTek Helio G100). Gunakan 'System Mali-G57 (Default)' agar OpenGL ES 3.0 stabil. Driver custom .zip/.adpkg (Turnip) hanya untuk perangkat Snapdragon Adreno.",
+                text = message,
                 style = MaterialTheme.typography.bodySmall,
                 color = GothamTextSecondary
             )
