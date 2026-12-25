@@ -1,10 +1,16 @@
 package com.example
 
+import android.hardware.display.DisplayManager
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Bundle
+import android.os.Process
+import android.view.Display
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -129,6 +135,7 @@ class EmulationActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
+        lockDisplayTo60Hz()
 
         val previewMode = intent.getBooleanExtra(EXTRA_PREVIEW_MODE, false)
         val gamePath = intent.getStringExtra(EXTRA_GAME_PATH) ?: ""
@@ -198,6 +205,12 @@ class EmulationActivity : ComponentActivity() {
                     gameSizeBytes in 1L..(1400L * 1024L * 1024L)
 
                 LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
+                LibretroNative.setCoreVar("ppsspp_locked_cpu_speed", "off")
+                LibretroNative.setCoreVar("ppsspp_software_rendering", "disabled")
+                LibretroNative.setCoreVar("ppsspp_hardware_tessellation", "disabled")
+                LibretroNative.setCoreVar("ppsspp_texture_deposterize", "disabled")
+                LibretroNative.setCoreVar("ppsspp_force_lag_sync", "disabled")
+                LibretroNative.setCoreVar("ppsspp_disable_range_culling", "disabled")
                 LibretroNative.setCoreVar(
                     "ppsspp_rendering_mode",
                     if (renderingMode.contains("skip", ignoreCase = true)) "nonbuffered" else "buffered"
@@ -209,7 +222,10 @@ class EmulationActivity : ComponentActivity() {
                 LibretroNative.setCoreVar("ppsspp_separate_io_thread", "enabled")
                 LibretroNative.setCoreVar("ppsspp_cache_iso", if (safeCacheIso) "enabled" else "disabled")
                 LibretroNative.setCoreVar("ppsspp_lazy_texture_caching", if (lazyTexCache) "enabled" else "disabled")
-                LibretroNative.setCoreVar("ppsspp_retain_changed_textures", "enabled")
+                // Disabling retain_changed_textures avoids heavy Mali memory churn & micro-stutters
+                LibretroNative.setCoreVar("ppsspp_retain_changed_textures", "disabled")
+                // Skipping GPU readbacks prevents synchronous glReadPixels stalls on mobile TBDR GPUs
+                LibretroNative.setCoreVar("ppsspp_skip_gpu_readbacks", "skip")
                 LibretroNative.setCoreVar("ppsspp_disable_slow_framebuffer_effects", if (disableSlowEffects) "enabled" else "disabled")
                 LibretroNative.setCoreVar(
                     "ppsspp_lower_resolution_for_effects",
@@ -264,8 +280,42 @@ class EmulationActivity : ComponentActivity() {
                                 GLSurfaceView(ctx).apply {
                                     setEGLContextClientVersion(deviceProfile.glesMajor)
                                     preserveEGLContextOnPause = true
+                                    // Hardware DPU upscales 720p backbuffer for free — slashes Mali bandwidth by ~60%
+                                    val useScaledSurface = resolution == "480x272" || deviceTier != "HIGH"
+                                    if (useScaledSurface) {
+                                        val dm = ctx.resources.displayMetrics
+                                        val longSide = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
+                                        val shortSide = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
+                                        if (shortSide > 720) {
+                                            val targetH = 720
+                                            val targetW = ((longSide.toFloat() / shortSide.toFloat()) * targetH)
+                                                .roundToInt()
+                                                .let { if (it % 2 != 0) it + 1 else it }
+                                                .coerceIn(960, 1920)
+                                            holder.setFixedSize(targetW, targetH)
+                                        }
+                                    }
+                                    holder.addCallback(object : SurfaceHolder.Callback {
+                                        override fun surfaceCreated(h: SurfaceHolder) {
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                try {
+                                                    h.surface.setFrameRate(
+                                                        60f,
+                                                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                                                    )
+                                                } catch (_: Throwable) {}
+                                            }
+                                        }
+
+                                        override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
+                                        override fun surfaceDestroyed(h: SurfaceHolder) {}
+                                    })
                                     setRenderer(object : GLSurfaceView.Renderer {
                                         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                                            // Keep PPSSPP JIT & GL thread on big performance cores (Cortex-A76)
+                                            try {
+                                                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                                            } catch (_: Throwable) {}
                                             val ok = LibretroNative.onSurfaceCreated()
                                             if (!ok) {
                                                 val err = LibretroNative.getLastError()
@@ -616,9 +666,29 @@ class EmulationActivity : ComponentActivity() {
         glView?.onPause()
     }
 
+    private fun lockDisplayTo60Hz() {
+        try {
+            val lp = window.attributes
+            val dm = getSystemService(DisplayManager::class.java)
+            val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            if (disp != null) {
+                val curMode = disp.mode
+                val sameRes60 = disp.supportedModes
+                    .filter { it.physicalWidth == curMode.physicalWidth && it.physicalHeight == curMode.physicalHeight }
+                    .minByOrNull { abs(it.refreshRate - 60f) }
+                if (sameRes60 != null) {
+                    lp.preferredDisplayModeId = sameRes60.modeId
+                }
+            }
+            lp.preferredRefreshRate = 60f
+            window.attributes = lp
+        } catch (_: Throwable) {}
+    }
+
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        lockDisplayTo60Hz()
         glView?.onResume()
         if (engineRunning) LibretroNative.setPaused(false)
     }

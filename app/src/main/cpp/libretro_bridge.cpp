@@ -311,6 +311,7 @@ namespace {
     int g_screen_w = 1280, g_screen_h = 720;
     int g_active_fbo_w = 480, g_active_fbo_h = 272;
     bool g_is_gles3 = true;
+    bool g_fbo_depth24s8 = false;
 
     GLuint g_fbo = 0, g_fbo_tex = 0, g_fbo_rbo = 0;
     GLuint g_sw_tex = 0;
@@ -398,6 +399,17 @@ namespace {
                 std::string ol = to_lower(opt);
                 if (ol.find("skip") != std::string::npos || ol.find("non") != std::string::npos) {
                     LOGI("CoreVar alias match %s: '%s' -> '%s'", key.c_str(), it->second.c_str(), opt.c_str());
+                    it->second = opt;
+                    return;
+                }
+            }
+        }
+        // 5. Cross-version alias for boolean/readback flags (e.g. "skip" <-> "enabled" <-> "yes")
+        if (key == "ppsspp_skip_gpu_readbacks" && (reqLow == "skip" || reqLow == "enabled")) {
+            for (const auto &opt : allowed) {
+                std::string ol = to_lower(opt);
+                if (ol.find("skip") != std::string::npos || ol == "enabled" || ol == "yes" || ol.find("no") != std::string::npos) {
+                    LOGI("CoreVar readback alias %s: '%s' -> '%s'", key.c_str(), it->second.c_str(), opt.c_str());
                     it->second = opt;
                     return;
                 }
@@ -516,6 +528,7 @@ namespace {
         if (status == GL_FRAMEBUFFER_COMPLETE) {
             g_active_fbo_w = w;
             g_active_fbo_h = h;
+            g_fbo_depth24s8 = tryDepth24Stencil8;
             g_cached_filter = g_linear_filter.load();
             LOGI("FBO ready: %dx%d (depth24s8=%d)", w, h, tryDepth24Stencil8 ? 1 : 0);
             return true;
@@ -663,15 +676,21 @@ namespace {
     void draw_textured_quad(GLuint tex, float uMax, float vMax, bool flipY) {
         if (g_screen_w <= 0 || g_screen_h <= 0 || !g_program || !g_vbo) return;
 
+        int mode = g_aspect_mode.load(std::memory_order_relaxed);
+        bool lin = g_linear_filter.load(std::memory_order_relaxed);
+
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, g_screen_w, g_screen_h);
         glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
         glDisable(GL_SCISSOR_TEST);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-
-        int mode = g_aspect_mode.load(std::memory_order_relaxed);
-        bool lin = g_linear_filter.load(std::memory_order_relaxed);
+        glDisable(GL_BLEND);
+        glDisable(GL_DITHER);
+        // Fullscreen mode covers 100% of pixels — skipping glClear halves screen DDR writes on Mali TBDR
+        if (mode != 2) {
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
 
         glUseProgram(g_program);
         glActiveTexture(GL_TEXTURE0);
@@ -728,6 +747,12 @@ namespace {
             float vMax = (float)height / (float)g_active_fbo_h;
             if (uMax > 1.0f) uMax = 1.0f;
             if (vMax > 1.0f) vMax = 1.0f;
+            // Discard temporary depth/stencil tiles BEFORE switching to framebuffer 0 so TBDR GPUs (Mali/Adreno/PowerVR) never flush them to DDR RAM
+            if (g_is_gles3 && g_fbo) {
+                GLenum att = g_fbo_depth24s8 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+                glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &att);
+            }
             draw_textured_quad(g_fbo_tex, uMax, vMax, !g_hw_render.bottom_left_origin);
         } else {
             glBindTexture(GL_TEXTURE_2D, g_sw_tex);
@@ -933,6 +958,10 @@ RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
 
     if (g_hw_render.context_reset) {
         g_hw_render.context_reset();
+    }
+    EGLDisplay curDpy = eglGetCurrentDisplay();
+    if (curDpy != EGL_NO_DISPLAY) {
+        eglSwapInterval(curDpy, 1);
     }
     g_game_loaded = true;
     return JNI_TRUE;
