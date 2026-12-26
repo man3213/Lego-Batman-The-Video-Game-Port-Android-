@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <algorithm>
+#include <chrono>
 #include "libretro.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RetroBridge", __VA_ARGS__)
@@ -307,6 +308,13 @@ namespace {
     std::atomic<bool> g_linear_filter{true};
     std::atomic<int> g_fbo_max_w{480};
     std::atomic<int> g_fbo_max_h{272};
+    std::atomic<int> g_target_fps{0};         // 0=Auto (Sesuaikan), 30, 45, 60
+    std::atomic<float> g_display_hz{60.0f};
+    std::atomic<bool> g_swap_interval_dirty{true};
+    std::atomic<bool> g_target_fps_dirty{true};
+    std::atomic<int> g_base_frameskip{2};
+    std::atomic<bool> g_base_auto_fs{true};
+    std::atomic<int> g_rendered_frames{0};
 
     int g_screen_w = 1280, g_screen_h = 720;
     int g_active_fbo_w = 480, g_active_fbo_h = 272;
@@ -324,6 +332,25 @@ namespace {
     bool g_cached_flip = false;
     GLuint g_cached_tex = 0;
     bool g_cached_filter = true;
+
+    // Last valid frame metadata for zero-flicker re-presentation when frameskip skips drawing
+    bool g_has_valid_frame = false;
+    bool g_last_is_hw = true;
+    float g_last_u_max = 1.0f;
+    float g_last_v_max = 1.0f;
+    bool g_last_flip_y = true;
+    bool g_suppress_present = false;
+    bool g_presented_this_call = false;
+
+    // GL-thread pacing & adaptive crowded-scene governor state
+    constexpr int64_t PSP_EMU_TICK_NS = 16683350LL; // ~59.94 Hz PSP native timing
+    int g_active_swap_interval = 1;
+    bool g_clock_ready = false;
+    std::chrono::steady_clock::time_point g_last_tick_time{};
+    std::chrono::steady_clock::time_point g_last_gov_change{};
+    int64_t g_tick_accum_ns = 0;
+    double g_run_ms_ema = 10.0;
+    int g_gov_frameskip = 2;
 
     void reset_core_symbols() {
         p_retro_init = nullptr;
@@ -475,6 +502,57 @@ namespace {
         g_cached_tex = 0;
         g_cached_w = -1;
         g_cached_h = -1;
+        g_has_valid_frame = false;
+    }
+
+    void set_core_var_resolved_locked(const std::string &key, const std::string &val) {
+        g_vars[key] = val;
+        auto it = g_allowed_values.find(key);
+        if (it != g_allowed_values.end()) {
+            resolve_variable_against_allowed(key, it->second);
+        }
+        g_vars_updated = true;
+    }
+
+    int compute_desired_swap_interval(int targetFps, float displayHz) {
+        if (targetFps == 30) {
+            if (displayHz >= 110.0f && displayHz <= 130.0f) return 4;
+            if (displayHz >= 85.0f && displayHz <= 95.0f) return 3;
+            if (displayHz >= 55.0f && displayHz <= 65.0f) return 2;
+        } else if (targetFps == 45) {
+            if (displayHz >= 85.0f && displayHz <= 95.0f) return 2;
+        } else if (targetFps == 60 || targetFps == 0) {
+            if (displayHz >= 110.0f && displayHz <= 130.0f) return 2;
+        }
+        return 1;
+    }
+
+    void apply_target_fps_vars_locked() {
+        int target = g_target_fps.load(std::memory_order_relaxed);
+        set_core_var_resolved_locked("ppsspp_frameskiptype", "number of frames");
+        if (target == 30) {
+            g_gov_frameskip = 1;
+            set_core_var_resolved_locked("ppsspp_frameskip", "1");
+            set_core_var_resolved_locked("ppsspp_auto_frameskip", "disabled");
+        } else if (target == 45) {
+            g_gov_frameskip = 2;
+            set_core_var_resolved_locked("ppsspp_frameskip", "2");
+            set_core_var_resolved_locked("ppsspp_auto_frameskip", "enabled");
+        } else if (target == 60) {
+            g_gov_frameskip = 2;
+            set_core_var_resolved_locked("ppsspp_frameskip", "2");
+            set_core_var_resolved_locked("ppsspp_auto_frameskip", "enabled");
+        } else {
+            // Auto (Sesuaikan): respect user frameskip while allowing up to 2+ skips in heavy crowds
+            bool autoOn = g_base_auto_fs.load(std::memory_order_relaxed);
+            int baseFs = g_base_frameskip.load(std::memory_order_relaxed);
+            int effFs = autoOn ? std::max(2, baseFs) : baseFs;
+            g_gov_frameskip = effFs;
+            set_core_var_resolved_locked("ppsspp_frameskip", std::to_string(effFs));
+            set_core_var_resolved_locked("ppsspp_auto_frameskip", autoOn ? "enabled" : "disabled");
+        }
+        g_last_gov_change = std::chrono::steady_clock::now();
+        LOGI("Target FPS applied: target=%dHz, frameskip=%d", target, g_gov_frameskip);
     }
 
     GLuint compile_shader(GLenum type, const char *src) {
@@ -740,20 +818,43 @@ namespace {
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
 
+    void present_cached_frame() {
+        if (!g_has_valid_frame) return;
+        GLuint tex = g_last_is_hw ? g_fbo_tex : g_sw_tex;
+        if (!tex) return;
+        draw_textured_quad(tex, g_last_u_max, g_last_v_max, g_last_flip_y);
+        g_presented_this_call = true;
+    }
+
     void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
-        if (!data || width == 0 || height == 0) return;
+        if (!data || width == 0 || height == 0) {
+            // Duplicate / skipped frame: re-present cached frame on final tick to prevent triple-buffer flicker
+            if (!g_suppress_present) {
+                present_cached_frame();
+            }
+            return;
+        }
         if (data == RETRO_HW_FRAME_BUFFER_VALID) {
             float uMax = (float)width / (float)g_active_fbo_w;
             float vMax = (float)height / (float)g_active_fbo_h;
             if (uMax > 1.0f) uMax = 1.0f;
             if (vMax > 1.0f) vMax = 1.0f;
+            g_has_valid_frame = true;
+            g_last_is_hw = true;
+            g_last_u_max = uMax;
+            g_last_v_max = vMax;
+            g_last_flip_y = !g_hw_render.bottom_left_origin;
+            g_rendered_frames.fetch_add(1, std::memory_order_relaxed);
             // Discard temporary depth/stencil tiles BEFORE switching to framebuffer 0 so TBDR GPUs (Mali/Adreno/PowerVR) never flush them to DDR RAM
             if (g_is_gles3 && g_fbo) {
                 GLenum att = g_fbo_depth24s8 ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
                 glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
                 glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &att);
             }
-            draw_textured_quad(g_fbo_tex, uMax, vMax, !g_hw_render.bottom_left_origin);
+            if (!g_suppress_present) {
+                draw_textured_quad(g_fbo_tex, uMax, vMax, g_last_flip_y);
+                g_presented_this_call = true;
+            }
         } else {
             glBindTexture(GL_TEXTURE_2D, g_sw_tex);
             size_t bpp = (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) ? 4 : 2;
@@ -768,7 +869,16 @@ namespace {
             if (g_is_gles3) {
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             }
-            draw_textured_quad(g_sw_tex, 1.0f, 1.0f, true);
+            g_has_valid_frame = true;
+            g_last_is_hw = false;
+            g_last_u_max = 1.0f;
+            g_last_v_max = 1.0f;
+            g_last_flip_y = true;
+            g_rendered_frames.fetch_add(1, std::memory_order_relaxed);
+            if (!g_suppress_present) {
+                draw_textured_quad(g_sw_tex, 1.0f, 1.0f, true);
+                g_presented_this_call = true;
+            }
         }
     }
 
@@ -828,6 +938,10 @@ namespace {
         g_buttons = 0;
         g_analog_x = 0;
         g_analog_y = 0;
+        g_clock_ready = false;
+        g_tick_accum_ns = 0;
+        g_rendered_frames = 0;
+        g_has_valid_frame = false;
     }
 }
 
@@ -860,6 +974,26 @@ RETRO_JNI(void, setMaxFboSize)(JNIEnv*, jobject, jint width, jint height) {
 RETRO_JNI(void, updateDisplayOptions)(JNIEnv*, jobject, jint aspectMode, jboolean linearFilter) {
     g_aspect_mode = aspectMode;
     g_linear_filter = linearFilter;
+}
+
+RETRO_JNI(void, setTargetFps)(JNIEnv*, jobject, jint targetFps, jfloat displayHz) {
+    int safeFps = (targetFps == 30 || targetFps == 45 || targetFps == 60) ? targetFps : 0;
+    float safeHz = (displayHz >= 40.0f && displayHz <= 240.0f) ? displayHz : 60.0f;
+    g_target_fps.store(safeFps, std::memory_order_relaxed);
+    g_display_hz.store(safeHz, std::memory_order_relaxed);
+    g_swap_interval_dirty.store(true, std::memory_order_release);
+    g_target_fps_dirty.store(true, std::memory_order_release);
+}
+
+RETRO_JNI(void, setBaseFrameskip)(JNIEnv*, jobject, jint maxFrameskip, jboolean autoEnabled) {
+    int safeFs = (maxFrameskip < 0) ? 0 : (maxFrameskip > 4 ? 4 : maxFrameskip);
+    g_base_frameskip.store(safeFs, std::memory_order_relaxed);
+    g_base_auto_fs.store(autoEnabled, std::memory_order_relaxed);
+    g_target_fps_dirty.store(true, std::memory_order_release);
+}
+
+RETRO_JNI(jint, getRenderedFrameCount)(JNIEnv*, jobject) {
+    return (jint)g_rendered_frames.load(std::memory_order_relaxed);
 }
 
 RETRO_JNI(void, setCoreVar)(JNIEnv *env, jobject, jstring key, jstring value) {
@@ -959,10 +1093,22 @@ RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
     if (g_hw_render.context_reset) {
         g_hw_render.context_reset();
     }
+    int desiredInterval = compute_desired_swap_interval(
+        g_target_fps.load(std::memory_order_relaxed),
+        g_display_hz.load(std::memory_order_relaxed)
+    );
     EGLDisplay curDpy = eglGetCurrentDisplay();
     if (curDpy != EGL_NO_DISPLAY) {
-        eglSwapInterval(curDpy, 1);
+        eglSwapInterval(curDpy, desiredInterval);
+        g_active_swap_interval = desiredInterval;
     }
+    g_swap_interval_dirty.store(false, std::memory_order_release);
+    apply_target_fps_vars_locked();
+    g_target_fps_dirty.store(false, std::memory_order_release);
+    g_clock_ready = false;
+    g_tick_accum_ns = 0;
+    g_run_ms_ema = 10.0;
+    g_rendered_frames.store(0, std::memory_order_relaxed);
     g_game_loaded = true;
     return JNI_TRUE;
 }
@@ -970,14 +1116,112 @@ RETRO_JNI(jboolean, onSurfaceCreated)(JNIEnv*, jobject) {
 RETRO_JNI(void, onSurfaceChanged)(JNIEnv*, jobject, jint w, jint h) {
     g_screen_w = w;
     g_screen_h = h;
+    g_swap_interval_dirty.store(true, std::memory_order_release);
 }
 
 RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
     if (!g_game_loaded.load(std::memory_order_relaxed) || !p_retro_run || g_paused.load(std::memory_order_relaxed)) {
         return;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
-    p_retro_run();
+
+    int target = g_target_fps.load(std::memory_order_relaxed);
+    float dispHz = g_display_hz.load(std::memory_order_relaxed);
+
+    if (g_swap_interval_dirty.exchange(false, std::memory_order_acq_rel)) {
+        int desired = compute_desired_swap_interval(target, dispHz);
+        EGLDisplay curDpy = eglGetCurrentDisplay();
+        if (curDpy != EGL_NO_DISPLAY && desired != g_active_swap_interval) {
+            eglSwapInterval(curDpy, desired);
+            g_active_swap_interval = desired;
+            g_clock_ready = false;
+            g_tick_accum_ns = 0;
+        } else {
+            g_active_swap_interval = desired;
+        }
+    }
+
+    if (g_target_fps_dirty.exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        apply_target_fps_vars_locked();
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    float effSwapHz = (g_active_swap_interval > 0) ? (dispHz / (float)g_active_swap_interval) : dispHz;
+
+    int ticksToRun = 1;
+    if (target == 30 && effSwapHz >= 26.0f && effSwapHz <= 35.0f) {
+        // Exact 30Hz swap cadence: 2 PSP ticks per visual frame = 100% game speed, 33.3ms budget!
+        ticksToRun = 2;
+        g_clock_ready = false;
+        g_tick_accum_ns = 0;
+    } else if (effSwapHz >= 55.0f && effSwapHz <= 65.0f) {
+        // Native 60Hz cadence: always 1 tick per vsync to avoid jitter-induced skipped frames
+        ticksToRun = 1;
+        g_clock_ready = false;
+        g_tick_accum_ns = 0;
+    } else {
+        // 45Hz (on 90Hz panel) or unthrottled 90Hz/120Hz panel: exact steady-clock 59.94Hz tick accumulator
+        if (!g_clock_ready) {
+            g_last_tick_time = now;
+            g_tick_accum_ns = PSP_EMU_TICK_NS;
+            g_clock_ready = true;
+        } else {
+            int64_t dtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - g_last_tick_time).count();
+            g_last_tick_time = now;
+            if (dtNs < 0) dtNs = 0;
+            if (dtNs > PSP_EMU_TICK_NS * 3) dtNs = PSP_EMU_TICK_NS * 3;
+            g_tick_accum_ns += dtNs;
+        }
+        ticksToRun = 0;
+        while (g_tick_accum_ns >= PSP_EMU_TICK_NS && ticksToRun < 2) {
+            g_tick_accum_ns -= PSP_EMU_TICK_NS;
+            ticksToRun++;
+        }
+    }
+
+    if (ticksToRun == 0) {
+        present_cached_frame();
+        return;
+    }
+
+    g_presented_this_call = false;
+    auto batchStart = std::chrono::steady_clock::now();
+    for (int i = 0; i < ticksToRun; ++i) {
+        g_suppress_present = (i + 1 < ticksToRun);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+        p_retro_run();
+    }
+    g_suppress_present = false;
+    if (!g_presented_this_call) {
+        present_cached_frame();
+    }
+
+    // Adaptive crowded-scene frameskip governor (with 1.5s cooldown so PPSSPP never thrashes)
+    auto batchEnd = std::chrono::steady_clock::now();
+    double runMs = std::chrono::duration<double, std::milli>(batchEnd - batchStart).count() / (double)ticksToRun;
+    if (runMs > 0.5 && runMs < 150.0) {
+        g_run_ms_ema = g_run_ms_ema * 0.85 + runMs * 0.15;
+    }
+    int64_t sinceGovMs = std::chrono::duration_cast<std::chrono::milliseconds>(batchEnd - g_last_gov_change).count();
+    if (sinceGovMs >= 1500) {
+        int nextFs = g_gov_frameskip;
+        if (target == 0 && g_base_auto_fs.load(std::memory_order_relaxed)) {
+            int floorFs = std::max(2, g_base_frameskip.load(std::memory_order_relaxed));
+            if (g_run_ms_ema > 19.0 && g_gov_frameskip < 3) nextFs = 3;
+            else if (g_run_ms_ema < 11.5 && g_gov_frameskip > floorFs) nextFs = floorFs;
+        } else if (target == 30) {
+            // Even in 30 FPS lock, escalate temporarily to 2 skips if a massive explosion spikes past 28ms/tick
+            if (g_run_ms_ema > 28.0 && g_gov_frameskip < 2) nextFs = 2;
+            else if (g_run_ms_ema < 18.0 && g_gov_frameskip > 1) nextFs = 1;
+        }
+        if (nextFs != g_gov_frameskip) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_gov_frameskip = nextFs;
+            set_core_var_resolved_locked("ppsspp_frameskip", std::to_string(nextFs));
+            g_last_gov_change = batchEnd;
+            LOGI("Crowd governor adjusted frameskip=%d (ema=%.1fms, target=%d)", nextFs, g_run_ms_ema, target);
+        }
+    }
 }
 
 RETRO_JNI(void, setPaused)(JNIEnv*, jobject, jboolean paused) {
@@ -985,6 +1229,8 @@ RETRO_JNI(void, setPaused)(JNIEnv*, jobject, jboolean paused) {
     if (!paused) {
         // Re-prime audio gently after resuming so there's no harsh burst
         g_audio_primed.store(false, std::memory_order_release);
+        g_clock_ready = false;
+        g_tick_accum_ns = 0;
     }
 }
 
@@ -992,6 +1238,8 @@ RETRO_JNI(void, resetGame)(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_game_loaded.load() && p_retro_reset) {
         ring_reset();
+        g_clock_ready = false;
+        g_tick_accum_ns = 0;
         p_retro_reset();
     }
 }

@@ -48,6 +48,9 @@ object LibretroNative {
 
     external fun setMaxFboSize(width: Int, height: Int)
     external fun updateDisplayOptions(aspectMode: Int, linearFilter: Boolean)
+    external fun setTargetFps(targetFps: Int, displayHz: Float)
+    external fun setBaseFrameskip(maxFrameskip: Int, autoEnabled: Boolean)
+    external fun getRenderedFrameCount(): Int
     external fun setCoreVar(key: String, value: String)
     external fun getLastError(): String
     external fun onSurfaceCreated(): Boolean

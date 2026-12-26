@@ -551,6 +551,36 @@ fun GraphicsTab(
         }
 
         item {
+            val fpsSubtitle = when (settings.targetFps) {
+                30 -> "Terkunci 30 FPS stabil & hemat panas — paling anti drop di tempat ramai."
+                45 -> "Seimbang antara halus & ringan (paling presisi di layar 90 Hz / 120 Hz)."
+                60 -> "Target 60 FPS penuh dengan auto-frameskip darurat saat adegan berat."
+                else -> "Sesuaikan otomatis (Auto): target 60 FPS, turunkan skip saat tempat ramai agar tetap lancar."
+            }
+            SettingSectionCard(
+                title = "Target FPS (Pilihan 30 / 45 / 60)",
+                subtitle = fpsSubtitle
+            ) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        0 to "Auto (Sesuaikan)",
+                        30 to "30 FPS Stabil",
+                        45 to "45 FPS Halus",
+                        60 to "60 FPS Maks"
+                    ).forEach { (fps, label) ->
+                        FilterChip(
+                            selected = settings.targetFps == fps,
+                            onClick = { onSave(settings.copy(targetFps = fps)) },
+                            label = { Text(label) },
+                            colors = chipColors,
+                            modifier = Modifier.testTag("fps_option_$fps")
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
             SettingSectionCard(
                 title = "Resolusi Render Internal",
                 subtitle = "1x PSP paling stabil 30–60 FPS di ${deviceProfile.gpuName}; pilih 2x HD jika FPS sudah aman."

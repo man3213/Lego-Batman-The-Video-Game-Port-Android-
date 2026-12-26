@@ -351,6 +351,7 @@ private fun LauncherScreen(
                                         putExtra(EmulationActivity.EXTRA_GAME_TITLE, game.displayTitle)
                                         putExtra(EmulationActivity.EXTRA_RESOLUTION, settings.resolution)
                                         putExtra(EmulationActivity.EXTRA_FRAMESKIP, settings.frameskip)
+                                        putExtra(EmulationActivity.EXTRA_TARGET_FPS, settings.targetFps)
                                         putExtra(EmulationActivity.EXTRA_ASPECT_MODE, settings.aspectMode)
                                         putExtra(EmulationActivity.EXTRA_RENDERING_MODE, settings.renderingMode)
                                         putExtra(EmulationActivity.EXTRA_LINEAR_FILTER, settings.linearFilter)

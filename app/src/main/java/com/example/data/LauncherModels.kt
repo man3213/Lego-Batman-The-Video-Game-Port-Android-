@@ -26,6 +26,7 @@ private val Context.dataStore by preferencesDataStore("lego_batman_psp_prefs")
 data class GraphicsSettings(
     val resolution: String = "480x272", // Default 1x smooth + bisa dinaikkan ke 2x HD / 3x FHD di tab Grafik
     val frameskip: String = "auto",     // "0", "1", "2", "auto"
+    val targetFps: Int = 0,             // 0=Auto (Sesuaikan), 30, 45, 60
     val aspectMode: Int = 0,            // 0=16:9 PSP, 1=4:3, 2=Full
     val renderingMode: String = "Buffered rendering",
     val linearFilter: Boolean = true,
@@ -115,6 +116,7 @@ class LauncherRepository(private val context: Context) {
     private object Keys {
         val RESOLUTION = stringPreferencesKey("resolution")
         val FRAMESKIP = stringPreferencesKey("frameskip")
+        val TARGET_FPS = intPreferencesKey("target_fps")
         val ASPECT = intPreferencesKey("aspect")
         val RENDERING_MODE = stringPreferencesKey("rendering_mode")
         val FILTER = booleanPreferencesKey("linear_filter")
@@ -138,6 +140,7 @@ class LauncherRepository(private val context: Context) {
         GraphicsSettings(
             resolution = prefs[Keys.RESOLUTION] ?: "480x272",
             frameskip = prefs[Keys.FRAMESKIP] ?: "auto",
+            targetFps = prefs[Keys.TARGET_FPS] ?: 0,
             aspectMode = prefs[Keys.ASPECT] ?: 0,
             renderingMode = prefs[Keys.RENDERING_MODE] ?: "Buffered rendering",
             linearFilter = prefs[Keys.FILTER] ?: true,
@@ -161,6 +164,7 @@ class LauncherRepository(private val context: Context) {
         context.dataStore.edit { p ->
             p[Keys.RESOLUTION] = s.resolution
             p[Keys.FRAMESKIP] = s.frameskip
+            p[Keys.TARGET_FPS] = s.targetFps
             p[Keys.ASPECT] = s.aspectMode
             p[Keys.RENDERING_MODE] = s.renderingMode
             p[Keys.FILTER] = s.linearFilter
@@ -177,6 +181,13 @@ class LauncherRepository(private val context: Context) {
             p[Keys.PAD_OPACITY] = s.padOpacity
             p[Keys.PAD_SCALE] = s.padScale
             p[Keys.HAPTIC] = s.hapticFeedback
+        }
+    }
+
+    suspend fun saveTargetFps(targetFps: Int) {
+        val safe = if (targetFps in setOf(0, 30, 45, 60)) targetFps else 0
+        context.dataStore.edit { p ->
+            p[Keys.TARGET_FPS] = safe
         }
     }
 

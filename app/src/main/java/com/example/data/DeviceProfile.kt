@@ -39,6 +39,7 @@ data class DeviceHardwareProfile(
             DeviceTier.LOW -> current.copy(
                 resolution = "480x272",
                 frameskip = "auto",
+                targetFps = 30,
                 renderingMode = "Skip buffer effects",
                 linearFilter = false,
                 hardwareTransform = true,
@@ -53,6 +54,7 @@ data class DeviceHardwareProfile(
             DeviceTier.BALANCED -> current.copy(
                 resolution = "480x272", // 1x native with crisp bilinear gives locked 30-60 FPS on Helio G100 / Mali-G57!
                 frameskip = "auto",
+                targetFps = 0,
                 renderingMode = "Buffered rendering",
                 linearFilter = true,
                 hardwareTransform = true,
@@ -66,7 +68,8 @@ data class DeviceHardwareProfile(
             )
             DeviceTier.HIGH -> current.copy(
                 resolution = "960x544",
-                frameskip = "0",
+                frameskip = "auto",
+                targetFps = 60,
                 renderingMode = "Buffered rendering",
                 linearFilter = true,
                 hardwareTransform = true,

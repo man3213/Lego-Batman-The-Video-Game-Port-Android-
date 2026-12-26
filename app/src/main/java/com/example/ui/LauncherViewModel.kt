@@ -127,6 +127,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
             "battery" -> current.copy(
                 resolution = "480x272",
                 frameskip = "auto",
+                targetFps = 30,
                 renderingMode = "Skip buffer effects",
                 linearFilter = false,
                 hardwareTransform = true,
@@ -139,7 +140,8 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
             )
             "sharp" -> current.copy(
                 resolution = "960x544",
-                frameskip = "0",
+                frameskip = "auto",
+                targetFps = 60,
                 renderingMode = "Buffered rendering",
                 linearFilter = true,
                 hardwareTransform = true,
@@ -153,6 +155,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
             else -> current.copy( // balanced (Advan X1 / Helio G100 / Mali-G57 optimal)
                 resolution = "480x272",
                 frameskip = "auto",
+                targetFps = 0,
                 renderingMode = "Buffered rendering",
                 linearFilter = true,
                 hardwareTransform = true,
@@ -166,9 +169,9 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
         }
         saveSettings(updated)
         val label = when (preset) {
-            "battery" -> "Preset Hemat (1x Skip Effects) diterapkan"
-            "sharp" -> "Preset Tajam (2x HD Buffered) diterapkan"
-            else -> "Preset Optimal Lancar (1x Auto-FS) diterapkan"
+            "battery" -> "Preset Hemat (30 FPS Stabil) diterapkan"
+            "sharp" -> "Preset Tajam (2x HD • 60 FPS) diterapkan"
+            else -> "Preset Optimal Lancar (Auto FPS) diterapkan"
         }
         _uiState.update { it.copy(statusMessage = label) }
     }

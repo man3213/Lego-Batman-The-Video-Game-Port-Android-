@@ -22,6 +22,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -44,6 +46,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -70,6 +74,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import com.example.data.DeviceProfileDetector
 import com.example.data.LauncherRepository
 import com.example.data.LegoBatmanCheck
@@ -79,6 +85,7 @@ import com.example.ui.StatusPill
 import com.example.ui.VirtualPadOverlay
 import com.example.ui.theme.GothamGold
 import com.example.ui.theme.GothamGoldBorder
+import com.example.ui.theme.GothamGoldContainer
 import com.example.ui.theme.GothamMidnight
 import com.example.ui.theme.GothamNavy
 import com.example.ui.theme.GothamSurfaceElevated
@@ -103,6 +110,7 @@ class EmulationActivity : ComponentActivity() {
         const val EXTRA_GAME_TITLE = "game_title"
         const val EXTRA_RESOLUTION = "resolution"
         const val EXTRA_FRAMESKIP = "frameskip"
+        const val EXTRA_TARGET_FPS = "target_fps"
         const val EXTRA_ASPECT_MODE = "aspect_mode"
         const val EXTRA_RENDERING_MODE = "rendering_mode"
         const val EXTRA_LINEAR_FILTER = "linear_filter"
@@ -123,19 +131,37 @@ class EmulationActivity : ComponentActivity() {
     }
 
     private var glView: GLSurfaceView? = null
+    private var activeSurfaceHolder: SurfaceHolder? = null
     private var engineRunning = false
+    private var activeTargetFps = 0
+    private var activeDisplayHz = 60f
     private var onMenuToggleRequested: (() -> Unit)? = null
     private var onInputPreviewUpdate: ((String) -> Unit)? = null
 
-    private var fpsFrameCount = 0
+    private var fpsLastRenderedCount = 0
     private var fpsLastTimeNs = 0L
+    private var displayManager: DisplayManager? = null
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val realHz = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.refreshRate ?: return
+            if (abs(realHz - activeDisplayHz) > 1.0f) {
+                activeDisplayHz = realHz
+                if (engineRunning) {
+                    LibretroNative.setTargetFps(activeTargetFps, realHz)
+                }
+            }
+        }
+    }
 
+    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
-        lockDisplayTo60Hz()
 
         val previewMode = intent.getBooleanExtra(EXTRA_PREVIEW_MODE, false)
         val gamePath = intent.getStringExtra(EXTRA_GAME_PATH) ?: ""
@@ -143,6 +169,13 @@ class EmulationActivity : ComponentActivity() {
         val gameTitle = intent.getStringExtra(EXTRA_GAME_TITLE) ?: "PSP Game"
         val resolution = intent.getStringExtra(EXTRA_RESOLUTION) ?: "480x272"
         val frameskip = intent.getStringExtra(EXTRA_FRAMESKIP) ?: "auto"
+        val initialTargetFps = intent.getIntExtra(EXTRA_TARGET_FPS, 0).let {
+            if (it in setOf(0, 30, 45, 60)) it else 0
+        }
+        activeTargetFps = initialTargetFps
+        displayManager = getSystemService(DisplayManager::class.java)
+        displayManager?.registerDisplayListener(displayListener, null)
+        activeDisplayHz = lockDisplayToTargetHz(initialTargetFps)
         val aspectMode = intent.getIntExtra(EXTRA_ASPECT_MODE, 0)
         val renderingMode = intent.getStringExtra(EXTRA_RENDERING_MODE) ?: "Buffered rendering"
         val linearFilter = intent.getBooleanExtra(EXTRA_LINEAR_FILTER, true)
@@ -199,11 +232,14 @@ class EmulationActivity : ComponentActivity() {
                     linearFilter = linearFilter
                 )
                 val isAutoFs = frameskip == "auto"
+                val parsedBaseFs = if (isAutoFs) 2 else (frameskip.toIntOrNull() ?: 2).coerceIn(0, 4)
                 val gameSizeBytes = File(gamePath).length()
                 val safeCacheIso = cacheIsoInRam &&
                     deviceProfile.totalRamGb >= 5.0f &&
                     gameSizeBytes in 1L..(1400L * 1024L * 1024L)
 
+                LibretroNative.setBaseFrameskip(parsedBaseFs, isAutoFs || frameskip != "0")
+                LibretroNative.setTargetFps(initialTargetFps, activeDisplayHz)
                 LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
                 LibretroNative.setCoreVar("ppsspp_locked_cpu_speed", "off")
                 LibretroNative.setCoreVar("ppsspp_software_rendering", "disabled")
@@ -211,13 +247,15 @@ class EmulationActivity : ComponentActivity() {
                 LibretroNative.setCoreVar("ppsspp_texture_deposterize", "disabled")
                 LibretroNative.setCoreVar("ppsspp_force_lag_sync", "disabled")
                 LibretroNative.setCoreVar("ppsspp_disable_range_culling", "disabled")
+                LibretroNative.setCoreVar("ppsspp_audio_latency", "medium")
                 LibretroNative.setCoreVar(
                     "ppsspp_rendering_mode",
                     if (renderingMode.contains("skip", ignoreCase = true)) "nonbuffered" else "buffered"
                 )
                 LibretroNative.setCoreVar("ppsspp_internal_resolution", resolution)
-                LibretroNative.setCoreVar("ppsspp_frameskip", if (isAutoFs) "1" else frameskip)
-                LibretroNative.setCoreVar("ppsspp_auto_frameskip", if (isAutoFs || frameskip != "0") "enabled" else "disabled")
+                LibretroNative.setCoreVar("ppsspp_frameskiptype", "number of frames")
+                LibretroNative.setCoreVar("ppsspp_frameskip", if (initialTargetFps == 30) "1" else parsedBaseFs.toString())
+                LibretroNative.setCoreVar("ppsspp_auto_frameskip", if (initialTargetFps == 30) "disabled" else if (isAutoFs || frameskip != "0") "enabled" else "disabled")
                 LibretroNative.setCoreVar("ppsspp_io_timing_method", "fast")
                 LibretroNative.setCoreVar("ppsspp_separate_io_thread", "enabled")
                 LibretroNative.setCoreVar("ppsspp_cache_iso", if (safeCacheIso) "enabled" else "disabled")
@@ -261,6 +299,7 @@ class EmulationActivity : ComponentActivity() {
             LegoBatmanPspTheme {
                 var showPad by remember { mutableStateOf(initialVirtualPad) }
                 var showFps by remember { mutableStateOf(initialShowFps) }
+                var targetFpsState by remember { mutableIntStateOf(initialTargetFps) }
                 var showMenu by remember { mutableStateOf(false) }
                 var currentFps by remember { mutableIntStateOf(0) }
                 var lastInputLabel by remember { mutableStateOf("Sentuh tombol atau analog untuk menguji") }
@@ -297,18 +336,17 @@ class EmulationActivity : ComponentActivity() {
                                     }
                                     holder.addCallback(object : SurfaceHolder.Callback {
                                         override fun surfaceCreated(h: SurfaceHolder) {
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                                try {
-                                                    h.surface.setFrameRate(
-                                                        60f,
-                                                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-                                                    )
-                                                } catch (_: Throwable) {}
-                                            }
+                                            activeSurfaceHolder = h
+                                            applySurfaceFrameRate(h, activeTargetFps)
                                         }
 
-                                        override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
-                                        override fun surfaceDestroyed(h: SurfaceHolder) {}
+                                        override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                            activeSurfaceHolder = h
+                                        }
+
+                                        override fun surfaceDestroyed(h: SurfaceHolder) {
+                                            if (activeSurfaceHolder === h) activeSurfaceHolder = null
+                                        }
                                     })
                                     setRenderer(object : GLSurfaceView.Renderer {
                                         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -337,12 +375,17 @@ class EmulationActivity : ComponentActivity() {
                                         override fun onDrawFrame(gl: GL10?) {
                                             LibretroNative.onDrawFrame()
                                             val now = System.nanoTime()
-                                            if (fpsLastTimeNs == 0L) fpsLastTimeNs = now
-                                            fpsFrameCount++
+                                            val totalRendered = LibretroNative.getRenderedFrameCount()
+                                            if (fpsLastTimeNs == 0L) {
+                                                fpsLastTimeNs = now
+                                                fpsLastRenderedCount = totalRendered
+                                                return
+                                            }
                                             val elapsed = now - fpsLastTimeNs
                                             if (elapsed >= 1_000_000_000L) {
-                                                val measured = (fpsFrameCount * 1_000_000_000L / elapsed).toInt()
-                                                fpsFrameCount = 0
+                                                val deltaFrames = (totalRendered - fpsLastRenderedCount).coerceAtLeast(0)
+                                                val measured = (deltaFrames * 1_000_000_000L / elapsed).toInt()
+                                                fpsLastRenderedCount = totalRendered
                                                 fpsLastTimeNs = now
                                                 runOnUiThread { currentFps = measured }
                                             }
@@ -442,15 +485,25 @@ class EmulationActivity : ComponentActivity() {
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         if (showFps && engineRunning) {
+                            val fpsHealthy = when (targetFpsState) {
+                                30 -> currentFps >= 26
+                                45 -> currentFps >= 39
+                                else -> currentFps >= 50
+                            }
+                            val fpsLabel = when (targetFpsState) {
+                                30 -> "$currentFps/30 FPS"
+                                45 -> "$currentFps/45 FPS"
+                                else -> "$currentFps FPS"
+                            }
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = GothamMidnight.copy(alpha = 0.72f),
                                 border = BorderStroke(1.dp, GothamGoldBorder)
                             ) {
                                 Text(
-                                    text = "$currentFps FPS",
+                                    text = fpsLabel,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (currentFps >= 50) StatusSuccess else GothamGold,
+                                    color = if (fpsHealthy) StatusSuccess else GothamGold,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                 )
                             }
@@ -495,6 +548,40 @@ class EmulationActivity : ComponentActivity() {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(checked = showFps, onCheckedChange = { showFps = it })
                                         Text("Tampilkan FPS Overlay", color = GothamTextPrimary)
+                                    }
+                                    Text(
+                                        text = "Target FPS:",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = GothamGold,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        val fpsChipColors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = GothamGoldContainer,
+                                            selectedLabelColor = GothamGold,
+                                            containerColor = GothamMidnight,
+                                            labelColor = GothamTextSecondary
+                                        )
+                                        listOf(0 to "Auto", 30 to "30", 45 to "45", 60 to "60").forEach { (fps, label) ->
+                                            FilterChip(
+                                                selected = targetFpsState == fps,
+                                                onClick = {
+                                                    targetFpsState = fps
+                                                    activeTargetFps = fps
+                                                    activeDisplayHz = lockDisplayToTargetHz(fps)
+                                                    activeSurfaceHolder?.let { applySurfaceFrameRate(it, fps) }
+                                                    if (engineRunning) {
+                                                        LibretroNative.setTargetFps(fps, activeDisplayHz)
+                                                    }
+                                                    lifecycleScope.launch {
+                                                        repo.saveTargetFps(fps)
+                                                    }
+                                                },
+                                                label = { Text(label) },
+                                                colors = fpsChipColors,
+                                                modifier = Modifier.testTag("ingame_fps_$fps")
+                                            )
+                                        }
                                     }
                                     if (engineRunning) {
                                         Row(
@@ -666,34 +753,68 @@ class EmulationActivity : ComponentActivity() {
         glView?.onPause()
     }
 
-    private fun lockDisplayTo60Hz() {
+    private fun applySurfaceFrameRate(holder: SurfaceHolder, targetFps: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val desiredRate = when (targetFps) {
+                    30 -> 30f
+                    45 -> 45f
+                    else -> 60f
+                }
+                holder.surface.setFrameRate(
+                    desiredRate,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                )
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun lockDisplayToTargetHz(targetFps: Int): Float {
+        var resolvedHz = 60f
         try {
             val lp = window.attributes
             val dm = getSystemService(DisplayManager::class.java)
             val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
             if (disp != null) {
                 val curMode = disp.mode
-                val sameRes60 = disp.supportedModes
+                resolvedHz = curMode.refreshRate
+                val sameResModes = disp.supportedModes
                     .filter { it.physicalWidth == curMode.physicalWidth && it.physicalHeight == curMode.physicalHeight }
-                    .minByOrNull { abs(it.refreshRate - 60f) }
-                if (sameRes60 != null) {
-                    lp.preferredDisplayModeId = sameRes60.modeId
+                val desiredMode = if (targetFps == 45) {
+                    // Prefer 90Hz for exact 2:1 45 FPS cadence, else fall back to closest 60Hz
+                    sameResModes.firstOrNull { it.refreshRate in 85f..95f }
+                        ?: sameResModes.minByOrNull { abs(it.refreshRate - 60f) }
+                } else {
+                    sameResModes.minByOrNull { abs(it.refreshRate - 60f) }
                 }
+                if (desiredMode != null) {
+                    lp.preferredDisplayModeId = desiredMode.modeId
+                    lp.preferredRefreshRate = desiredMode.refreshRate
+                } else {
+                    lp.preferredRefreshRate = 60f
+                }
+            } else {
+                lp.preferredRefreshRate = 60f
             }
-            lp.preferredRefreshRate = 60f
             window.attributes = lp
         } catch (_: Throwable) {}
+        return resolvedHz
     }
 
     override fun onResume() {
         super.onResume()
         hideSystemBars()
-        lockDisplayTo60Hz()
+        activeDisplayHz = lockDisplayToTargetHz(activeTargetFps)
+        if (engineRunning) {
+            LibretroNative.setTargetFps(activeTargetFps, activeDisplayHz)
+        }
         glView?.onResume()
         if (engineRunning) LibretroNative.setPaused(false)
     }
 
     override fun onDestroy() {
+        displayManager?.unregisterDisplayListener(displayListener)
+        displayManager = null
         super.onDestroy()
         if (engineRunning) {
             LibretroNative.shutdown()
